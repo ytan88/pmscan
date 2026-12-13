@@ -13,8 +13,7 @@
 #include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
-#include <linux/swap.h>		/* must precede leafops.h (SWP_HWPOISON) */
-#include <linux/leafops.h>
+#include <linux/swap.h>
 
 #include "pmscan.h"
 
@@ -152,19 +151,19 @@ static void ms_ptw_leaf(struct ms_ptw *w, unsigned long va, unsigned long pfn,
  * one PMD (order PMD_ORDER: a THP migration or device-private entry).
  */
 static void ms_ptw_softleaf(struct ms_ptw *w, unsigned long va, unsigned long nr,
-			    softleaf_t e, bool soft_dirty, unsigned int order)
+			    ms_leaf_t e, bool soft_dirty, unsigned int order)
 {
 	u16 bits = soft_dirty ? MS_PTB_SD : 0;
 
-	if (softleaf_is_swap(e))
+	if (ms_leaf_is_swap(e))
 		ms_ptw_leaf(w, va, swp_offset(e), nr, MS_EXT_SWAP, swp_type(e), bits, order);
-	else if (softleaf_is_migration(e))
-		ms_ptw_leaf(w, va, softleaf_to_pfn(e), nr, MS_EXT_MIGR, 0, bits, order);
-	else if (softleaf_is_device_private(e) || softleaf_is_device_exclusive(e))
-		ms_ptw_leaf(w, va, softleaf_to_pfn(e), nr, MS_EXT_DEVP, 0, bits, order);
-	else if (softleaf_is_hwpoison(e))
-		ms_ptw_leaf(w, va, softleaf_to_pfn(e), nr, MS_EXT_HWPOISON, 0, bits, order);
-	else if (softleaf_is_marker(e))
+	else if (ms_leaf_is_migration(e))
+		ms_ptw_leaf(w, va, ms_leaf_to_pfn(e), nr, MS_EXT_MIGR, 0, bits, order);
+	else if (ms_leaf_is_device_private(e) || ms_leaf_is_device_exclusive(e))
+		ms_ptw_leaf(w, va, ms_leaf_to_pfn(e), nr, MS_EXT_DEVP, 0, bits, order);
+	else if (ms_leaf_is_hwpoison(e))
+		ms_ptw_leaf(w, va, ms_leaf_to_pfn(e), nr, MS_EXT_HWPOISON, 0, bits, order);
+	else if (ms_leaf_is_marker(e))
 		ms_ptw_leaf(w, va, 0, nr, MS_EXT_MARKER, 0, bits, order);
 	else
 		ms_ptw_leaf(w, va, 0, nr, MS_EXT_OTHER, 0, bits, order);
@@ -218,7 +217,7 @@ static void ms_walk_pte_range(struct ms_ptw *w, pmd_t *pmd, unsigned long addr,
 		if (pte_none(pte))
 			continue;
 		if (!pte_present(pte)) {
-			ms_ptw_softleaf(w, addr, 1, softleaf_from_pte(pte),
+			ms_ptw_softleaf(w, addr, 1, ms_leaf_from_pte(pte),
 					pte_swp_soft_dirty(pte), 0);
 			continue;
 		}
@@ -262,7 +261,7 @@ static void ms_walk_pmd_range(struct ms_ptw *w, pud_t *pudp, unsigned long addr,
 		} else if (!pmd_present(pmd)) {
 			/* THP migration or device-private entry: one 2M entry */
 			ms_ptw_softleaf(w, addr, (next - addr) >> PAGE_SHIFT,
-					softleaf_from_pmd(pmd), pmd_swp_soft_dirty(pmd),
+					ms_leaf_from_pmd(pmd), pmd_swp_soft_dirty(pmd),
 					PMD_SHIFT - PAGE_SHIFT);
 		} else if (pmd_leaf(pmd)) {
 			/* 2M leaf: THP, DAX, huge zero folio, pfnmap. Clip to [addr, next). */
@@ -277,11 +276,10 @@ static void ms_walk_pmd_range(struct ms_ptw *w, pud_t *pudp, unsigned long addr,
 				bits |= MS_PTB_D;
 			if (!(pmd_flags(pmd) & _PAGE_NX))
 				bits |= MS_PTB_X;
-			if (pmd_special(pmd)) {
+			if (ms_pmd_is_zero(pmd, w->vma))
+				bits |= MS_PTB_S | MS_PTB_Z;	/* the huge zero folio: special too */
+			else if (ms_pmd_special(pmd))
 				bits |= MS_PTB_S;
-				if (w->zero_pmd)
-					bits |= MS_PTB_Z;
-			}
 			if (pmd_soft_dirty(pmd))
 				bits |= MS_PTB_SD;
 			if (pmd_protnone(pmd))
@@ -327,7 +325,7 @@ static void ms_walk_pud_range(struct ms_ptw *w, p4d_t *p4dp, unsigned long addr,
 				bits |= MS_PTB_D;
 			if (!(pud_flags(pud) & _PAGE_NX))
 				bits |= MS_PTB_X;
-			if (pud_special(pud))
+			if (ms_pud_special(pud))
 				bits |= MS_PTB_S;
 			ms_ptw_leaf(w, addr, pfn, (next - addr) >> PAGE_SHIFT,
 				    MS_EXT_PUD, 0, bits, PUD_SHIFT - PAGE_SHIFT);
@@ -376,7 +374,7 @@ void ms_ptw_vma(struct ms_ptw *w, struct vm_area_struct *vma)
 	}
 	if (vma->vm_flags & (VM_IO | VM_PFNMAP))
 		vbits |= MS_PTB_IO;
-	w->zero_pmd = ms_pmd_special_is_zero(vma);
+	w->vma = vma;
 
 	pgdp = pgd_offset(w->mm, addr);
 	for (; addr < end && !w->stop; pgdp++, addr = next) {

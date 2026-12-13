@@ -88,7 +88,7 @@ Read the `cross-view` line first. `nothing hidden` means that the kernel's proce
 | Row | Meaning |
 |---|---|
 | `pmscan ps` | the time; the kernel version; the paging mode (`4-level paging` = 48-bit addresses, `5-level` = 57-bit); `PTI on` = page-table isolation, the Meltdown fix, which gives each process a second top-level page table without the kernel in it; the uptime |
-| `processes` | how many processes have user memory and are listed, how many threads they run in total, and how many kernel threads were skipped (they have no user memory). When the task walk reached the module's `max_entries`, a line `! TRUNCATED: ...` follows. Processes are then missing, and the line says how to reload the module with a larger limit |
+| `processes` | how many processes have user memory and are listed, how many threads they run in total, and how many kernel threads were skipped (they have no user memory). When the task walk reached the module's `max_entries`, a line `! TRUNCATED: ...` follows. Processes are then missing, and the line says how to reload the module with a larger limit. The same line, with another reason, appears when the task list was longer than the module's 32 MiB response limit (tens of thousands of processes); a larger `max_entries` does not help there |
 | `memory` | the total resident memory (RSS) of the listed processes, split into anonymous, file and shared memory, and their total swapped-out memory. A memory map shared by several processes (`vfork`) is counted once. Pages shared *between* maps, such as libc's code, count in every process, so the total is more than the RAM actually in use |
 | `found by` | the three kernel walks, and how many distinct memory maps (`mm_struct`s) each found. `(truncated)` means a walk stopped at `max_entries`; `unavailable` means it could not run. The **task list** holds every process. The **MGLRU lists** are the page-reclaim lists, one per memory cgroup; `in N memcgs` counts the lists walked, many of them empty. The **swap list** holds only processes that have had pages swapped out |
 | `init_mm` | at the end of the `found by` row. `ok (via kallsyms)`: the kernel's own memory descriptor was found and checked through the module's own lookup. `ok (via params)`: through the addresses `load.sh` passed. `unresolved`: not found or not valid, so the swap walk is unavailable (load the module with `scripts/load.sh`; the [kernel log](troubleshooting.md#kernel-log) says why) |
@@ -122,7 +122,7 @@ One indented line per item follows:
 |---|---|
 | `VSZ` | virtual size: everything mapped, resident or not |
 | `ANON` `FILE` `SHMEM` | the three parts of `RSS`: anonymous memory (heap, stacks), file pages (code, mapped files) and shared memory |
-| `START` | when the process started: `HH:MM` today, `MonDD` this year, otherwise the year |
+| `START` | when the process started: `HH:MM` today, `MonDD` this year, otherwise the year. When the clock was set forward since (a paused virtual machine, a clock correction), the earlier time the kernel stamped on the process's `/proc/PID` directory (see rule R3 in [libs.md](libs.md)) |
 | `FLAGS` | five letters, `-` when off: `L` on an MGLRU list · `S` on the swap list · `K` KSM page merging on · `H` registered for transparent huge pages (khugepaged) · `D` the memory map is shared with another process (`vfork`, `CLONE_VM`) |
 | `CGROUP` | the process's control group (from `/proc/PID/cgroup`), such as its systemd service or user session |
 
@@ -154,7 +154,9 @@ itself; and the paging mode.
 
 A `deep:` line counts the verdicts. `--deep` is slow, because it runs a full `libs` check on every
 process. It is also passive: it never brings a page back into any process's RAM. So a process
-whose loader data is swapped out shows `? incomplete`. So do a 32-bit process, whose `link_map`
+whose loader data is swapped out shows `? incomplete`, and so does one whose vDSO page is not in
+RAM yet (every process on a freshly booted virtual machine, until something reads that page: a
+plain `pmscan libs PID` does). So do a 32-bit process, whose `link_map`
 is not read, and a static program without a dynamic section, which has none
 ([R9](libs.md#how-pmscan-keeps-a-clean-system-clean)). So does a busy process with a thread that
 kept running each time C4 looked ([C4](libs.md#c4-threads)). To check such a process, stop it
@@ -169,14 +171,14 @@ A hint is a pointer, not a verdict. To find out whether something is really wron
 |---|---|
 | `deleted` / `upgraded` | the executable was deleted or replaced on disk since the process started (`upgraded`: by a package update) |
 | `memfd` | it runs from a memfd or tmpfs: the program exists only in memory |
-| `odd-path` | the executable is in `/tmp`, `/dev/shm`, `/var/tmp`, or another place other users can write to |
-| `preload` | `LD_PRELOAD` or `LD_AUDIT` is set in its environment (`preload?`: the environment is swapped out) |
+| `odd-path` | the executable is in `/tmp`, `/dev/shm`, `/var/tmp`, `/run/shm`, or another place other users can write to; or a root process runs a file that another user owns (or that lies under a folder another user owns) |
+| `preload` | `LD_PRELOAD` or `LD_AUDIT` is set in its environment (`preload?`: part of the environment could not be read: it is swapped out, or larger than the 256 KiB the module reads) |
 | `jit` | it has executable memory that comes from no file, as JIT compilers produce |
 | `wx` | a mapping is writable and executable at once |
 | `code-written` | a code page has a private copy: patched code, a breakpoint or a uprobe |
 | `uprobes` | the kernel has placed uprobes in it |
 | `traced` | a debugger or tracer is attached |
-| `renamed` | its name does not match its executable or `argv[0]` (`renamed?`: `argv[0]` is swapped out) |
+| `renamed` | its name does not match its executable or `argv[0]` (`renamed?`: `argv[0]` could not be read: it is swapped out, or runs past the first page of the arguments) |
 | `kthread-name` | a user process named like a kernel thread (`kworker/0:1`) |
 | `hidden` | found by a kernel walk but missing from `/proc` |
 | `busy` | its memory-map lock was held, so its counters were skipped |

@@ -40,7 +40,8 @@ may read the mapped files for their section headers and symbols, and for the byt
 that is not in RAM. That can bring those files into the page cache. Kernel addresses are refused.
 
 `map` exits with 0 when it printed its view, and with 2 on an error. When the module had to cut
-its response short, the view ends with `incomplete: <why>` and the exit status is 3. Ctrl-C exits
+its response short, the VMA table and `--elf` views end with `incomplete: <why>` and the exit
+status is 3; the `ADDR` view walks one address and does not depend on the whole table. Ctrl-C exits
 with 130 (129 for `SIGHUP`, 143 for `SIGTERM`). A reader that closes the output early (`| head`)
 gives 141.
 
@@ -159,16 +160,16 @@ process 20991 sleep  /usr/lib/cargo/bin/coreutils/sleep   mm ffff88cf0e90c600  p
 55 VMAs · 17.2 MiB virtual · 7.8 MiB resident (file 6.6, anon 0.2, private copies 1.1) · 0.0 MiB swapped
 
 START         END           PERM  SIZE   RSS  SWAP  PRIV  OBJECT                SEGMENT                       SECTIONS (from the file)
-    EXTENT (virtual)          -> BACKED BY                     COUNT x SIZE KIND  FLAGS      SOURCE
+    EXTENT (virtual)          -> BACKED BY                     COUNT x SIZE KIND     FLAGS      SOURCE
 6407a4cb9000  6407a4dad000  r--p  976K  976K     -     -  sleep                 LOAD0 R--                     .note.gnu.build-id .interp .gnu.* .dynsym .dynstr .rela.*
-    6407a4cb9000-6407a4cba000 -> pa 000114801000-000114802000       1 x 4K  pte   -A-------  file
-    6407a4cba000-6407a4cbb000 -> pa 0001103ce000-0001103cf000       1 x 4K  pte   -A-------  file
-    6407a4cbb000-6407a4cbc000 -> pa 00042e3d7000-00042e3d8000       1 x 4K  pte   -A-------  file
-    6407a4cbc000-6407a4cbd000 -> pa 0001147ed000-0001147ee000       1 x 4K  pte   -A-------  file
-    6407a4cbd000-6407a4cd1000 -> pa 000119f64000-000119f78000      20 x 4K  pte   -A-------  file
-    6407a4cd1000-6407a4cd2000 -> pa 000117a87000-000117a88000       1 x 4K  pte   -A-------  file
-    6407a4cd2000-6407a4cd3000 -> pa 00011210a000-00011210b000       1 x 4K  pte   -A-------  file
-    6407a4cd3000-6407a4cd5000 -> pa 000119fa0000-000119fa2000       2 x 4K  pte   -A-------  file
+    6407a4cb9000-6407a4cba000 -> pa 000114801000-000114802000       1 x 4K  pte      -A-------  file
+    6407a4cba000-6407a4cbb000 -> pa 0001103ce000-0001103cf000       1 x 4K  pte      -A-------  file
+    6407a4cbb000-6407a4cbc000 -> pa 00042e3d7000-00042e3d8000       1 x 4K  pte      -A-------  file
+    6407a4cbc000-6407a4cbd000 -> pa 0001147ed000-0001147ee000       1 x 4K  pte      -A-------  file
+    6407a4cbd000-6407a4cd1000 -> pa 000119f64000-000119f78000      20 x 4K  pte      -A-------  file
+    6407a4cd1000-6407a4cd2000 -> pa 000117a87000-000117a88000       1 x 4K  pte      -A-------  file
+    6407a4cd2000-6407a4cd3000 -> pa 00011210a000-00011210b000       1 x 4K  pte      -A-------  file
+    6407a4cd3000-6407a4cd5000 -> pa 000119fa0000-000119fa2000       2 x 4K  pte      -A-------  file
 ```
 
 | Column | Meaning |

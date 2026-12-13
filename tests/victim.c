@@ -20,9 +20,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#ifndef STATIC
-#include <dlfcn.h>
-#endif
+#include <dlfcn.h>		/* a static glibc program has dlopen() too (its own libc copy) */
 
 #define PAGE 4096UL
 #define PG(p) ((void *)((unsigned long)(p) & ~(PAGE - 1)))
@@ -86,10 +84,12 @@ static const unsigned char RET0[] = { 0x31, 0xc0, 0xc3 };	/* xor eax,eax; ret */
 /* mov eax, SYS_pause; syscall; jmp back: a thread that sleeps in foreign code */
 static const unsigned char PAUSE_LOOP[] = { 0xb8, 0x22, 0, 0, 0, 0x0f, 0x05, 0xeb, 0xf7 };
 
-/* RELRO data of this program: a function pointer the "relro" mode redirects */
+/* RELRO data of this program: a function pointer the "relro" mode redirects. A PIE puts a const
+ * pointer in .data.rel.ro by itself; a non-PIE build (RHEL's gcc) would put it in .rodata, so the
+ * section is named: the mode must change RELRO data on every toolchain. */
 static pid_t my_getppid(void) { return getppid(); }
 struct ops { pid_t (*get)(void); };
-static const struct ops ops_tab = { my_getppid };
+static const struct ops ops_tab __attribute__((section(".data.rel.ro"))) = { my_getppid };
 static const struct ops *volatile ops_ptr = &ops_tab;
 
 #ifndef STATIC
@@ -224,7 +224,20 @@ static int tamper(int argc, char **argv)
 			die("read");
 		fexecve(fd, av, environ);
 		die("fexecve");
+	} else if (!strcmp(mode, "dlopen")) {		/* a plugin from a normal directory (a static program: NSS-like) */
+		if (!dlopen("libz.so.1", RTLD_NOW))
+			die("dlopen libz.so.1");
 #ifndef STATIC
+	} else if (!strcmp(mode, "gotremap")) {	/* the GOT page mapped anew (anonymous), copied back, one slot hooked */
+		void **slot = got_slot("getppid");
+		unsigned char copy[PAGE];
+		void *pg = PG(slot);
+
+		memcpy(copy, pg, PAGE);
+		if (mmap(pg, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != pg)
+			die("mmap over the GOT");
+		memcpy(pg, copy, PAGE);
+		*slot = dlsym(RTLD_DEFAULT, "getpid");	/* another function of the right library: no C1 */
 	} else if (!strcmp(mode, "patch") || !strcmp(mode, "patch-same") || !strcmp(mode, "pageout")) {
 		unsigned char *p = dlsym(RTLD_DEFAULT, "strfry");	/* libc code nobody calls */
 		unsigned char nops[2] = { 0x90, 0x90 };
@@ -238,8 +251,6 @@ static int tamper(int argc, char **argv)
 		set_got("getppid", dlsym(RTLD_DEFAULT, "getpid"));
 	} else if (!strcmp(mode, "gotdlopen")) {	/* GOT slot -> an RTLD_LOCAL library */
 		set_got("getppid", dlsym(open_lib(arg, RTLD_NOW | RTLD_LOCAL), "getppid"));
-	} else if (!strcmp(mode, "dlopen")) {		/* a plugin from a normal directory */
-		open_lib("libz.so.1", RTLD_NOW);
 	} else if (!strcmp(mode, "unlink")) {		/* a link_map entry unlinked to hide */
 		struct link_map *lm;
 

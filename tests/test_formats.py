@@ -12,6 +12,7 @@ import os
 import signal
 import stat
 import struct
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -202,6 +203,17 @@ class Parsers(unittest.TestCase):
         self.assertRegex(lines[5], r"^  PTE\[0x1a1\] +pa 0x10f2e1d08 +0x000000011eed9025 +- +P U A, executable$")
         heads = [lines[1].index(h) for h in ("ENTRY AT", "VALUE", "NEXT TABLE", "FLAGS")]
         self.assertEqual([lines[2].index(c) for c in ("pa 0x114f72650", "0x8000", "PUD at", "P W")], heads)
+
+    def test_extent_kind_column_width(self):
+        """review 2026-12-12: `marker` and `hwpoison` are longer than `pte`: FLAGS and SOURCE must
+        start in the same column for every kind."""
+        v = types.SimpleNamespace(is_file=True, private=0, present=7)
+        rows = [addrspace.extent_row(v, f"651f791a0000-651f791a7000 -> - {7:6d} x 4K {kind:8s} A--X-----")[0]
+                for kind in ("pte", "marker", "hwpoison")]
+        cols = {tuple(r.index(c) for c in ("A--X", "file")) for r in rows}
+        self.assertEqual(len(cols), 1, rows)
+        head = addrspace.EXTENT_HEAD
+        self.assertEqual(head.index("FLAGS"), rows[0].index("A--X"), (head, rows[0]))
 
     def test_extent_header_lines_up(self):
         """map --phys: the header of the extent rows starts each column where the rows do."""
@@ -695,6 +707,29 @@ class OutputFolder(unittest.TestCase):
             out.discard()
         self.assertEqual(os.listdir(self.elsewhere), [])
 
+    def test_new_dir_removed_on_failure(self):
+        """review 2026-12-12: "on an error nothing is written": a DIR that did not exist is made by
+        the run and removed again when the run fails; one that existed stays."""
+        new = os.path.join(self.d, "new", "deeper")
+        out = X.Output(new, "victim.42")
+        try:
+            out.write("victim.mem", b"m")
+        finally:
+            out.discard()
+        self.assertFalse(os.path.lexists(os.path.dirname(new)), os.listdir(self.d))   # both folders it made
+        self.assertTrue(os.path.isdir(self.d))
+        os.mkdir(self.base)
+        out = X.Output(self.base, "victim.42")
+        out.discard()
+        self.assertTrue(os.path.isdir(self.base))
+        out = X.Output(new, "victim.42")                           # a committed run keeps its DIR
+        try:
+            out.write("manifest.txt", b"x")
+            out.commit()
+        finally:
+            out.close()
+        self.assertTrue(os.path.isfile(os.path.join(new, "victim.42", "manifest.txt")))
+
     def test_modes(self):
         out = X.Output(self.base, "victim.42")
         try:
@@ -807,8 +842,7 @@ class OutputFolder(unittest.TestCase):
         names = {n for n, _ in ops}
         self.assertLessEqual({"makedirs", "mkdir", "open O_CREAT", "rename", "rmdir", "unlink"}, names, ops)
         self.assertEqual([op for op in ops if op[1] != 1234], [])
-        self.assertEqual(sorted(os.listdir(self.base)), ["a", "victim.42"])
-        self.assertEqual(os.listdir(os.path.join(self.base, "a", "b")), [])
+        self.assertEqual(sorted(os.listdir(self.base)), ["victim.42"])      # a/b, made by the failed run, is gone
 
     def test_interrupted_while_deleting_the_earlier_one(self):
         """Ctrl-C while commit() deletes the earlier extraction: the new one stays in place, and
@@ -1327,6 +1361,24 @@ class MapRoundTrip(unittest.TestCase):
         self.assertIn(f" inode_size={os.path.getsize(VICTIM)} ", head[1])
         self.assertIn("auxv_bias=- (AT_ENTRY is not this object's)", "\n".join(head))
 
+    def test_program_pages_are_its_own(self):
+        """A clean program's bytes come from its own pages and the page cache: none is `replaced`
+        (the record's device is a number, pmap's a 'MAJ:MIN' string; the two must be compared as one)."""
+        from emu import EmuTransport
+        p = subprocess.Popen([VICTIM, "clean"], stdout=subprocess.PIPE)
+        try:
+            pid = int(p.stdout.readline().split()[1])
+            time.sleep(0.2)
+            with tempfile.TemporaryDirectory() as out, contextlib.redirect_stdout(io.StringIO()) as buf:
+                cli.main(["extract", str(pid), "-o", out, "--json", "--no-run"], kernel=K.Kernel(EmuTransport()))
+                image = json.loads(buf.getvalue())["image"]
+        finally:
+            p.kill()
+            p.wait()
+            p.stdout.close()
+        self.assertNotIn("replaced", image["bytes"], image["bytes"])
+        self.assertGreater(image["bytes"].get("file", 0) + image["bytes"].get("cache", 0), 0, image["bytes"])
+
     def test_sigterm_leaves_nothing_behind(self):
         """SIGTERM (or SIGHUP) during extract: the unfinished folder is deleted, exit 143."""
         from emu import EmuTransport
@@ -1444,6 +1496,25 @@ class FlaggedRegion(unittest.TestCase):
 
 
 @unittest.skipUnless(os.path.exists(VICTIM), NO_VICTIM)
+class PsStart(unittest.TestCase):
+    def test_started_after_a_clock_step(self):
+        """core-py r7 1: START is today's HH:MM for a process that started today, also when the
+        clock was set forward since it started (btime alone would date it in the future)."""
+        child = subprocess.Popen(["sleep", "30"])
+        try:
+            with open(f"/proc/{child.pid}/stat") as f:
+                ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+            start_ns = ticks * (1_000_000_000 // os.sysconf("SC_CLK_TCK"))
+            jumped = start_ns + 10 * 86400 * 1_000_000_000
+            today = time.strftime("%H:%M")
+            self.assertEqual(ps._started(start_ns, child.pid)[:3], today[:3])
+            self.assertEqual(ps._started(jumped, child.pid)[:3], today[:3])
+            self.assertNotEqual(ps._started(jumped)[:3], today[:3])      # btime alone: 10 days ahead
+        finally:
+            child.kill()
+            child.wait()
+
+
 class PsLive(unittest.TestCase):
     """ps through the emulator: the walks, the header, the table, hints and JSON."""
 
@@ -1453,6 +1524,30 @@ class PsLive(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             rc = cli.main(["ps", *opts], kernel=K.Kernel(EmuTransport()))
         return rc, buf.getvalue()
+
+    def test_truncated_cause(self):
+        """review 2026-12-12: a task list cut at the module's 32 MiB text limit is not the
+        max_entries case, and the advice to reload with max_entries=16384 would not help."""
+        from emu import EmuTransport
+
+        class Cut(EmuTransport):
+            def text(self, name, request=None):
+                t = super().text(name, request)
+                return t + "# truncated\n" if name == "tasks" else t
+
+        class Max(EmuTransport):
+            def text(self, name, request=None):
+                t = super().text(name, request)
+                return t.replace(" ==\n", " TRUNCATED (raise max_entries) ==\n", 1) if name == "tasks" else t
+        for transport, want, not_want in ((Cut, "cut at its size limit", "max_entries=16384"),
+                                          (Max, "max_entries=16384", "size limit")):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli.main(["ps"], kernel=K.Kernel(transport()))
+            line = next((l for l in buf.getvalue().splitlines() if "TRUNCATED" in l), "")
+            self.assertIn(want, line, buf.getvalue()[:400])
+            self.assertNotIn(not_want, line)
+            self.assertEqual(rc, 3, line)
 
     def test_memfd_program(self):
         with victim("memfd-exec") as pid:
@@ -1516,3 +1611,33 @@ class SelfCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- extract: a program file too large
+@unittest.skipUnless(os.path.exists(VICTIM), NO_VICTIM)
+class ExtractOversize(unittest.TestCase):
+    def test_program_file_over_the_copy_limit_is_refused(self):
+        """review 2026-12-12: the image is the file's size (the exe inode), so `truncate -s 20G` on a
+        copy of a small program, which runs fine, made extract allocate and copy 20 GiB. It is an
+        error now (exit 2, nothing written), like a copy of 2 GiB or more in libs."""
+        from emu import EmuTransport
+        from pmscan.objects import MAX_FILE_COPY
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "victim-huge")
+            shutil.copy2(VICTIM, exe)
+            os.truncate(exe, MAX_FILE_COPY + 4096)          # sparse: costs nothing
+            p = subprocess.Popen([exe, "clean"], stdout=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"})
+            try:
+                pid = int(p.stdout.readline().split()[1])
+                out = os.path.join(d, "out")
+                buf, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+                    rc = cli.main(["extract", str(pid), "-o", out], kernel=K.Kernel(EmuTransport()))
+            finally:
+                p.kill()
+                p.wait()
+                p.stdout.close()
+            self.assertEqual(rc, 2, err.getvalue())
+            self.assertIn("larger than the 2 GiB pmscan copies", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertFalse(os.path.lexists(out))

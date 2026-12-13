@@ -885,7 +885,9 @@ def _source(proc, p, va, off, dev, ino, swapin, special=None):
     if special is not None:
         same = vma.name == special
     else:
-        same = vma.is_file and (vma.dev, vma.ino) == (dev, ino) and p.pgoff == off // PAGE
+        # the record names the file mapped at @va when it was read (the VMA list is older); its
+        # device is a number, pmap's is 'MAJ:MIN'
+        same = (p.dev, p.ino) == (_dev_number(dev), ino) and p.pgoff == off // PAGE
     if not same:                        # something else is mapped over the object's range
         if p.has_data:
             return "replaced", p.data, 0

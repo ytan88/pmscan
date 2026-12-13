@@ -42,7 +42,8 @@ extract and understand what you see:
 pmscan reads the kernel's own data structures instead of trusting `/proc`. Each check compares two
 views that should agree: the kernel and the loader, memory and the file on disk, `/proc` and the
 kernel's lists. If someone faked one view, it stands out. pmscan is a forensic and educational tool
-for Linux on x86-64. It was built and tested on Ubuntu with kernel `7.0.0-48-generic`.
+for Linux on x86-64. It builds and runs on kernels from 5.14 to 7.0: Ubuntu 22.04, 24.04 and 26.04
+and RHEL 9 were tested ([docs/kernels.md](docs/kernels.md)).
 
 > **Warning:** pmscan loads code into the running kernel. A bug in a kernel module can freeze or
 > crash the machine. Save your work first, or use a virtual machine. Loading the module marks the
@@ -68,7 +69,7 @@ for Linux on x86-64. It was built and tested on Ubuntu with kernel `7.0.0-48-gen
 | You need | Because |
 |---|---|
 | Linux on x86-64 | the module walks x86-64 page tables |
-| A kernel close to `7.0` (tested: Ubuntu `7.0.0-48-generic`) | the module reads kernel structures directly |
+| A kernel from 5.14 to 7.0 (tested: Ubuntu 22.04, 24.04, 26.04; RHEL 9. [List](docs/kernels.md#the-kernels)) | the module reads kernel structures directly; the build adapts to the kernel's interface |
 | Root access (`sudo`) on the host | only root, outside containers, can open the module's files |
 | Module signing not enforced (usually: Secure Boot off) | the module is not signed |
 | `gcc`, `make` and the headers of the running kernel | to build the module |
@@ -91,8 +92,12 @@ On Ubuntu or Debian:
 ```sh
 sudo apt install build-essential linux-headers-$(uname -r) python3
 ```
-Elsewhere, install `gcc`, `make`, Python 3 and the headers of the running kernel (`uname -r`; on
-Fedora: `kernel-devel`).
+On RHEL 9, AlmaLinux 9, Rocky Linux 9 or Fedora:
+```sh
+sudo dnf install kernel-devel-$(uname -r) gcc make python3 elfutils-libelf-devel
+```
+Elsewhere, install `gcc`, `make`, Python 3 and the headers of the running kernel (`uname -r`).
+The headers must belong to the running kernel: after a kernel update, reboot first.
 
 ### Step 3: get the source and build the module
 ```sh
@@ -102,13 +107,15 @@ make
 ```
 This builds the module for the running kernel into `build/pmscan.ko`. You can ignore a line like
 `Skipping BTF generation ... unavailability of vmlinux`. Run every later command from this
-directory.
+directory. The build first checks which interfaces the kernel's headers provide and adapts the
+module to them ([how](docs/kernels.md#how-the-build-adapts-to-the-kernel)); `make` works the same
+way on every supported kernel.
 
 ### Step 4: load the module
 ```sh
 sudo scripts/load.sh
 ```
-Use `scripts/load.sh` rather than plain `insmod`. The script passes the addresses of two kernel
+Use `scripts/load.sh` rather than plain `insmod`. The script passes the addresses of a few kernel
 symbols that the module needs but cannot always find on its own. It uses them as a fallback and
 a cross-check ([details](docs/how-it-works.md#module-parameters)), and it unloads any older copy
 first. `make load` builds and loads in one step.
@@ -439,7 +446,8 @@ The kernel stays marked as tainted (`O`, `E`) until the next reboot. `make clean
 | `pmscan: /proc/pmscan not found: load the module (sudo scripts/load.sh)` | `sudo scripts/load.sh` |
 | `insmod: ... Key was rejected by service` | Secure Boot requires signed modules: turn it off, or sign the module |
 | `insmod: ... Operation not permitted` | kernel lockdown (Secure Boot) refuses unsigned modules: turn it off, or sign the module |
-| `make`: `/lib/modules/.../build: No such file or directory` | `sudo apt install linux-headers-$(uname -r)` |
+| `make`: `/lib/modules/.../build: No such file or directory` | `sudo apt install linux-headers-$(uname -r)` (RHEL 9: `sudo dnf install kernel-devel-$(uname -r)`) |
+| `make`: `/bin/sh: 1: gcc-12: not found` (any `gcc-N`) | the kernel was built with that compiler: `sudo apt install gcc-N` |
 
 For the other messages, with their causes and fixes, see
 [docs/troubleshooting.md](docs/troubleshooting.md).
@@ -456,6 +464,7 @@ For the other messages, with their causes and fixes, see
 | [docs/map.md](docs/map.md) | `pmscan map`: options, the VMA table, physical extents, the ELF view, the walk of one address |
 | [docs/ps.md](docs/ps.md) | `pmscan ps`: options, header rows, columns, hints |
 | [docs/how-it-works.md](docs/how-it-works.md) | the module and the command, the `/proc/pmscan` files, module parameters, JSON, limits, source layout, tests |
+| [docs/kernels.md](docs/kernels.md) | the kernels pmscan was built and run on, how one source builds on all of them, what an older kernel cannot show |
 | [docs/troubleshooting.md](docs/troubleshooting.md) | error messages and their fixes |
 
 ## Development

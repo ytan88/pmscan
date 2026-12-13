@@ -163,6 +163,10 @@ with `kill -STOP PID`, run pmscan, then let it go on with `kill -CONT PID`.
 **Kernel workers.** Some threads belong to the kernel (io_uring and vhost workers) and run no
 program code. C4 skips them and counts them in its summary.
 
+**Without the loader's view** (a 32-bit process), a second mapping of a known file cannot be
+told from one the loader made. A thread in it is *not checked*, with the same reason C2 gives,
+never a finding on its own.
+
 **Its summary** counts the threads: `12 threads`.
 
 ## Why attackers like code with no file
@@ -229,7 +233,10 @@ then listed as *allowed*: counted and shown, but they do not change the exit sta
 
 **Two shapes are never excused.** Even in a JIT process, code that lies **inside a library's
 image**, or that **starts with an ELF header**, stays a finding (C1, C2's shared memory, and C4).
-JIT engines never put their code in those places.
+JIT engines never put their code in those places. "Inside a library's image" means on one of
+its segments (`PT_LOAD`). Some libraries leave an unmapped page between two segments (the
+`ld.so` of glibc 2.35, Ubuntu 22.04, has one), and the kernel gives such a hole to any `mmap()`
+that fits: code there is plain anonymous code, not code inside the library.
 
 ### PCRE2: a narrower rule
 

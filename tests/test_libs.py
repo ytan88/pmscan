@@ -22,6 +22,7 @@ from pmscan import elf as E, kernel as K, libs as L, report as R  # noqa: E402
 # the test programs: tests/build/, or the folder PMSCAN_TEST_BUILD names (make -C tests B=DIR), as test_formats
 BUILD = os.path.abspath(os.environ.get("PMSCAN_TEST_BUILD") or os.path.join(HERE, "build"))
 VICTIM = os.path.join(BUILD, "victim")
+VICTIM_STATIC_PIE = os.path.join(BUILD, "victim-static-pie")
 ENV = {"PATH": "/usr/bin:/bin"}         # the caller's LD_PRELOAD and the like would be findings
 LIBZ = next((p for p in ("/usr/lib/x86_64-linux-gnu/libz.so.1", "/usr/lib64/libz.so.1", "/lib64/libz.so.1",
                           "/usr/lib/libz.so.1") if os.path.exists(p)), "/usr/lib/x86_64-linux-gnu/libz.so.1")
@@ -233,6 +234,54 @@ class Helpers(unittest.TestCase):
         self.assertEqual(L.location(r, 1000, "/home/u/a.so"), ("note", "in the owner's home"))
         self.assertEqual(L.location(r, 1000, "/memfd:x")[0], "finding")
 
+    def test_location_inside_a_chroot(self):
+        """review 2026-12-12: a plain chroot() prefixes every path the kernel gives (Root.prefix);
+        the place is judged inside the process's root, so /srv/jail/tmp/x.so is "in /tmp"."""
+        D, F = 0o40755, 0o100644
+
+        class Root:
+            prefix = "/srv/jail"
+
+            def __init__(self, files):
+                self.files = files
+
+            def stat(self, p):
+                t = self.files.get(p.rstrip("/") or "/")
+                return types.SimpleNamespace(st_mode=t[0], st_uid=t[1], st_gid=t[1], st_dev=t[2]) if t else None
+
+            def users(self):
+                return {0: ("root", 0, "/root"), 1000: ("u", 1000, "/home/u")}
+        r = Root({"/": (D, 0, 1), "/tmp": (0o41777, 0, 1), "/tmp/x.so": (F, 1000, 1), "/usr": (D, 0, 1),
+                  "/usr/lib": (D, 0, 1), "/usr/lib/a.so": (F, 0, 1), "/home": (D, 0, 1), "/home/u": (D, 1000, 1),
+                  "/home/u/a.so": (F, 1000, 1)})
+        self.assertEqual(L.location(r, 1000, "/srv/jail/tmp/x.so")[0], "finding")
+        self.assertEqual(L.location(r, 1000, "/srv/jail/usr/lib/a.so"), (None, None))
+        self.assertEqual(L.location(r, 1000, "/srv/jail/home/u/a.so"), ("note", "in the owner's home"))
+        self.assertEqual(L.in_root(r, "/srv/jail/usr/lib/a.so"), "/usr/lib/a.so")
+        self.assertEqual(L.in_root(r, "/srv/jailed/a.so"), "/srv/jailed/a.so")    # not the prefix
+        self.assertEqual(L.in_root(types.SimpleNamespace(), "/usr/lib/a.so"), "/usr/lib/a.so")
+
+    def test_runpath_in_an_appimage_mount(self):
+        """review 2026-12-12: RUNPATH $ORIGIN/../lib of an AppImage expands under /tmp/.mount_X; like
+        the location (R5), it is a note when that is a mount of its own, a finding when just a name."""
+        lb = L.Libs.__new__(L.Libs)
+        lb.res, lb.uid, lb.program = R.Result("libs"), 1000, types.SimpleNamespace(path="/tmp/.mount_ab/usr/bin/app")
+        lb.res.check("L4", "")
+
+        def root_with(mount_dev):
+            tmp = types.SimpleNamespace(st_mode=0o41777, st_uid=0, st_gid=0, st_dev=1)
+            mnt = types.SimpleNamespace(st_mode=0o40755, st_uid=1000, st_gid=1000, st_dev=mount_dev)
+            return types.SimpleNamespace(stat=lambda p: mnt if p.startswith("/tmp/.mount_ab") else
+                                         tmp if p.startswith("/tmp") else None)
+        obj = types.SimpleNamespace(path="/tmp/.mount_ab/usr/bin/app", label="app",
+                                    elf=types.SimpleNamespace(runpath="$ORIGIN/../lib", rpath=None))
+        self.assertFalse(lb._search_path_odd(obj, root_with(9), {}))       # another device: a mount
+        self.assertEqual([(i.severity, i.id) for i in lb.res.items], [("note", "L4")])
+        self.assertIn("AppImage mount", lb.res.items[0].text)
+        lb.res.items.clear()
+        self.assertTrue(lb._search_path_odd(obj, root_with(1), {}))        # /tmp's device: a name only
+        self.assertEqual([(i.severity, i.id) for i in lb.res.items], [("finding", "L4")])
+
     def test_expand_dst(self):
         lb = L.Libs.__new__(L.Libs)
         lb.program = types.SimpleNamespace(path="/opt/app/bin/app")
@@ -321,6 +370,67 @@ class Helpers(unittest.TestCase):
             self.assertEqual([L.replacement(Root(), dpkg, p, 0, soname) for p in (new, old)], [None, None])
             dpkg.available = False
             self.assertIsNone(L.replacement(Root(), dpkg, new, 0))
+
+    def test_start_wall_after_a_clock_step(self):
+        """The wall-clock start of a process is btime + its start offset, unless the clock was set
+        forward since it started (a paused VM, a clock correction): then its /proc directory, which
+        the kernel stamped no earlier than the process started, carries the earlier, true time, and
+        that one is taken. The module's start= is ns since boot: the child's own is read from
+        /proc/PID/stat (clock ticks)."""
+        child = subprocess.Popen(["sleep", "30"])
+        try:
+            with open(f"/proc/{child.pid}/stat") as f:
+                ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+            start_ns = ticks * (1_000_000_000 // os.sysconf("SC_CLK_TCK"))
+            dir_time = os.stat(f"/proc/{child.pid}").st_ctime
+            now = time.time()
+            t = L.start_wall(start_ns)
+            self.assertLess(abs(t - now), 5, (t, now))
+            self.assertLess(abs(L.start_wall(start_ns, child.pid) - now), 5)
+            # the clock was set forward 10 days after the child started: btime makes it start in the
+            # future, its /proc directory's time wins
+            jumped = start_ns + 10 * 86400 * 1_000_000_000
+            self.assertGreater(L.start_wall(jumped), now + 9 * 86400)
+            self.assertEqual(L.start_wall(jumped, child.pid), dir_time)
+            self.assertEqual(L.start_wall(jumped, 2 ** 22 + 7), L.start_wall(jumped))   # no such process
+        finally:
+            child.kill()
+            child.wait()
+
+    def test_replacement_after_a_clock_step(self):
+        """core-py r7 1: a library upgraded after the process started is still a note ("package")
+        when the clock was set forward in between: the file's change time is after the process's
+        /proc directory's time, though before the start btime gives."""
+        child = subprocess.Popen(["sleep", "30"])
+        try:
+            with open(f"/proc/{child.pid}/stat") as f:
+                ticks = int(f.read().rsplit(")", 1)[1].split()[19])
+            jumped = ticks * (1_000_000_000 // os.sysconf("SC_CLK_TCK")) + 10 * 86400 * 1_000_000_000
+            with tmpdir() as tmp:
+                os.makedirs(tmp + "/usr/lib")
+                time.sleep(0.05)
+                with open(tmp + "/usr/lib/libz.so.1.9.9", "w") as f:        # the upgrade, after the child
+                    f.write("new")
+
+                class Root:
+                    prefix, reachable, pid = "", True, child.pid
+
+                    def path(self, p):
+                        return tmp + p
+
+                    def stat(self, p):
+                        try:
+                            st = os.stat(tmp + p)
+                        except OSError:
+                            return None
+                        return types.SimpleNamespace(st_mode=st.st_mode, st_ctime=st.st_ctime, st_uid=0)
+                dpkg = types.SimpleNamespace(available=True, trusted=True, owner=lambda p: "zlib1g")
+                self.assertEqual(L.replacement(Root(), dpkg, "/usr/lib/libz.so.1.9.9", jumped), "package")
+                Root.pid = None                 # without the process's directory, btime alone: too late
+                self.assertIsNone(L.replacement(Root(), dpkg, "/usr/lib/libz.so.1.9.9", jumped))
+        finally:
+            child.kill()
+            child.wait()
 
     def test_replacement_before_chroot(self):
         """A daemon that loaded its libraries and then chrooted (avahi-daemon into /etc/avahi): its
@@ -559,6 +669,9 @@ def child(argv, may_fail=False, **kw):
     p = subprocess.Popen(argv, stdout=subprocess.PIPE, **kw)
     try:
         line = p.stdout.readline().split()
+        if line[:1] == [b"skip"]:               # the child found its host cannot do what it needs
+            p.kill()
+            raise unittest.SkipTest(b" ".join(line[1:]).decode())
         if len(line) < 2 or line[0] != b"ready":
             try:
                 status = p.wait(timeout=5)
@@ -804,6 +917,36 @@ class Live(unittest.TestCase):
             rc, d = libs_json(pid)
         self.assertTrue(any("memfd" in i["text"] for i in d["findings"] if i["id"] == "L4"), d["findings"])
 
+    def test_static_pie_dlopen_is_clean(self):
+        """review 2026-12-12: a static-pie program that dlopen()ed a library (NSS, gconv) had its
+        objects taken for hidden preloads (L3), and the ld.so copy static dlopen loads got M6
+        findings for the RELRO data it writes itself."""
+        if not os.path.exists(VICTIM_STATIC_PIE):
+            self.skipTest("no static-pie victim")
+        if not os.path.exists(LIBZ):
+            self.skipTest("no libz")
+        with child([VICTIM_STATIC_PIE, "dlopen"]) as pid:
+            rc, d = libs_json(pid)
+        self.assertEqual(ids(d), [], ids(d))
+        self.assertEqual(rc, 1 if l4(d) else 0)
+        names = {o["name"] for o in d["objects"]}
+        self.assertTrue(any(n.startswith("libz") for n in names), names)
+        self.assertTrue(any(n.startswith("ld-linux") for n in names), names)     # static dlopen loads ld.so
+        preloads = [o for o in d["objects"] if o["kind"] == "preload"]
+        self.assertEqual(preloads, [])
+
+    def test_got_page_remapped_is_a_finding(self):
+        """review 2026-12-12: the GOT page mapped anew as anonymous memory (copied back, one slot
+        hooked) was "not checked" by M2 and M6, with a clean verdict and exit 3; it is a finding."""
+        with child([VICTIM, "gotremap"]) as pid:
+            rc, d = libs_json(pid)
+        found = {i for i, _ in ids(d)}
+        self.assertIn("M2", found, ids(d))
+        m2 = [t for i, t in ids(d) if i == "M2"]
+        self.assertTrue(any("not mapped from its file" in t for t in m2), m2)
+        self.assertEqual(rc, 1)
+        self.assertFalse([x for x in ids(d, "not_checked") if x[0] in ("M2", "M6")], ids(d, "not_checked"))
+
     def test_data_mapping_written(self):
         """libs 7: an ELF file mapped as data and written (a private copy) is data: no M1."""
         if not os.path.exists(LIBZ):
@@ -820,7 +963,10 @@ class Live(unittest.TestCase):
             self.skipTest("no libz")
         code = (READY_PY + "z=ctypes.CDLL(sys.argv[1])\nf=open(sys.argv[1],'rb')\n"
                 "m=mmap.mmap(f.fileno(),4096,flags=mmap.MAP_PRIVATE,prot=mmap.PROT_READ|mmap.PROT_WRITE,offset=0x3000)\n"
-                "m[0x100:0x140]=b'\\xcc'*64\nassert libc.mprotect(addr(m),4096,5)==0\nready()\n")
+                "m[0x100:0x140]=b'\\xcc'*64\n"
+                # SELinux (RHEL) denies execmod: running a private file mapping that was written to
+                "if libc.mprotect(addr(m),4096,5): print('skip mprotect(PROT_EXEC) of a patched file mapping "
+                "refused (SELinux execmod)',flush=True); sys.exit(0)\nready()\n")
         with child([sys.executable, "-I", "-c", code, LIBZ]) as pid:
             rc, d = libs_json(pid)
         c2 = [t for i, t in ids(d) if i == "C2"]

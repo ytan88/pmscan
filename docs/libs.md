@@ -364,6 +364,10 @@ The `Checks` title, a header row, and one row per check, always in the order L1 
 | `incomplete` (`?`) | part of the check could not run; the reasons are under `Not checked` (with `-v`) and in the verdict |
 | `skipped` | not asked for: L5 without `--pkg` |
 
+A finding that an allow rule matched is listed under `Allowed by rule` and does not count: the
+check's status and its object's mark are those of what remains. In the JSON output the status
+`incomplete` is spelled `not_checked`.
+
 The checks fall into four groups:
 
 | Group | Question | Checks |
@@ -606,6 +610,13 @@ A check may have several **Finding:** or **Not checked:** bullets, one per case.
   pointers in RELRO are M6's job.)
 - **Finding:** a GOT entry points somewhere other than a definition of its symbol: a hijacked
   function call.
+- **Finding:** the page holding GOT entries is not mapped from the object's file (mapped anew as
+  anonymous memory and copied back, say): the GOT was replaced, which hides a hook from a
+  comparison with the file. M6 reports the same for the rest of the RELRO data on that page, and
+  M4 for `.dynamic` when it shares the page.
+- **Not checked:** slots that cannot be read; the slots of an object whose symbols are not fully
+  known (its file was not read, or its copy is cut short); and a slot that points into an object
+  without section headers, where the definition cannot be placed.
 - **Example:** `7454 slots in 45 objects (1563 lazy)`: all 7,454 slots checked point to a
   definition of their symbol, and 1,563 still point to their own lazy-binding stub (the function
   has not been called yet). With preloads, `; N interposed` counts the symbols a preload took over.
@@ -614,6 +625,8 @@ A check may have several **Finding:** or **Not checked:** bullets, one per case.
 - **Compares** the init and fini function pointers (`.preinit_array`, `.init_array`,
   `.fini_array`, `DT_INIT`, `DT_FINI`) with the object's own code.
 - **Finding:** such a pointer points outside its object's code.
+- **Not checked:** an array or a `.dynamic` entry that cannot be read in memory, and every object
+  when the loader's view is not readable (a 32-bit process).
 - **Example:** `203 entries`: all point into their object's code.
 
 #### M4: .dynamic
@@ -626,7 +639,8 @@ A check may have several **Finding:** or **Not checked:** bullets, one per case.
 - **Not checked:** an object whose headers come from memory because pmscan did not read its file,
   the reason given. The reasons: the file could not be opened; it is larger than 2 GiB, or did not
   fit in the 2 GiB copy budget; part of a shared-memory file is not in RAM under `--passive`; or
-  the read failed.
+  the read failed. Its shape is not judged either: headers rebuilt from memory can be cut by a
+  page that is not in RAM.
 - **Example:** `45 objects`: all identical to their files.
 
 #### M5: program image
@@ -655,8 +669,12 @@ A check may have several **Finding:** or **Not checked:** bullets, one per case.
 - **Compares** the data that becomes read-only after start-up (vtables, function-pointer tables)
   with the file plus its relocations.
 - **Finding:** the data differs from what the file and its relocations give.
+- **Finding:** the RELRO data is not mapped from the object's file (mapped anew as anonymous
+  memory and copied back): it was replaced, as M2 says of a GOT page.
 - **Not checked:** an object whose file pmscan did not read, as for M4. Also RELRO data that is
-  larger than pmscan compares, not mapped from the file, or not readable in memory.
+  larger than pmscan compares, or not readable in memory. The loader, the start-up code of a
+  static program, and a copy of `ld.so` that a static program's `dlopen()` loaded as a library
+  write their own RELRO data before it is protected: only their relocations are compared.
 - **Example:** `45 objects`: no change beyond what relocation explains.
 
 ### C: code that is not a loaded library
@@ -691,6 +709,7 @@ These checks are covered in depth in [code-outside-libraries.md](code-outside-li
 #### C3: ELF in anon
 - **Looks for** an ELF image in executable anonymous memory: a library loaded without a file.
 - **Finding:** any such image.
+- **Not checked:** a region whose first page cannot be read.
 - **Example:** empty: none.
 
 #### C4: threads
@@ -705,7 +724,9 @@ These checks are covered in depth in [code-outside-libraries.md](code-outside-li
   a patched copy of a library is always a finding
   ([code-outside-libraries.md](code-outside-libraries.md#what-the-checks-print)).
 - **Not checked:** the threads whose registers or stack cannot be read, and the thread list when
-  it cannot be read. So is a thread still running each time pmscan looked. A busy process (a thread
+  it cannot be read. So is a thread still running each time pmscan looked, and a thread in a
+  second mapping of a known file when the loader's view is not readable (C2 cannot tell either
+  whether the loader knows that mapping). A busy process (a thread
   that computes without pause) therefore ends with exit status 3 when there is no finding. To look
   at it, stop the process with `kill -STOP PID`, run pmscan, then resume it with `kill -CONT PID`.
   The *not checked* item names the command.
@@ -927,7 +948,13 @@ normal desktop or server at "no findings". Some messages cite them by ID, for ex
   mapped files of the root they had before. When the daemon's own root has no answer, that earlier
   root and its package database are asked. Without a package database, a newer file that root
   owns is a note too. That note says that pmscan cannot tell an upgrade from anything else. In
-  every other case it is a finding.
+  every other case it is a finding. "Newer than the process" compares the file's change time with
+  the process's start. The kernel gives that start as today's clock minus the time since boot, and
+  when the clock was set forward after the process started (a virtual machine that was paused and
+  resumed, a clock correction), that start is too late: an upgrade in between would look older
+  than the process. So pmscan also reads the time stamped on the process's `/proc/PID` directory,
+  which the kernel wrote with the clock of that moment and which cannot be older than the
+  process, and takes the earlier of the two.
 - **R4: JIT runtimes by their engine.** Node/V8, Java, SpiderMonkey (GNOME), LLVM, LuaJIT, .NET and
   GStreamer's ORC are recognised because their engine library is actually loaded, never by process
   name. The library must export the engine's own symbols, and only root may be able to change its

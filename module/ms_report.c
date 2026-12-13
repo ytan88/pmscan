@@ -60,7 +60,7 @@ static u64 ms_current_memcg_id(void)
 
 static bool ms_on_lru_list(struct mm_struct *mm)
 {
-#ifdef CONFIG_LRU_GEN_WALKS_MMU
+#ifdef MS_HAVE_LRU_GEN_MM_LIST
 	return !list_empty(&mm->lru_gen.list);
 #else
 	return false;

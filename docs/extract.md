@@ -50,8 +50,8 @@ sudo ./pmscan extract 1772 --object libc.so.6        # also libc, as found in me
 sudo ./pmscan extract 1772 --flagged                 # also everything a check flagged
 ```
 The exit status is that of the `libs` checks: 0, 1 for findings, 3 when some checks could not run,
-and 2 on an error. On an error nothing is written, and an earlier extraction of the same PID stays
-as it was. The same holds for a run interrupted before its files are complete: 130 for Ctrl-C, 129
+and 2 on an error. On an error nothing is written (a `DIR` the run itself created is removed again),
+and an earlier extraction of the same PID stays as it was. The same holds for a run interrupted before its files are complete: 130 for Ctrl-C, 129
 for `SIGHUP` and 143 for `SIGTERM`. A run can also be interrupted after that, while the earlier
 extraction is being deleted (still 130, 129 or 143). Then the new extraction stays, and the
 message on stderr names the earlier folder left behind ([below](#the-output-folder)). When the
@@ -230,7 +230,7 @@ folder above it, up to `/`, and adds a `note` for each folder that:
 - other users can write to, and that has no sticky bit: `PATH is writable by other users (mode M,
   no sticky bit): ...`.
 
-`PATH` is `DIR` as given, or the real path of a folder above it. Use a directory of your own for
+`PATH` is `DIR` as an absolute path, or the real path of a folder above it. Use a directory of your own for
 evidence.
 
 Write access for the folder's group does not count when that group is your own private group, as
@@ -391,7 +391,7 @@ $ grep '^  ' pmscan_output/sleep.20991/sleep.map | head -12
 | `# hdr_va` | where the header is mapped, the load bias, the bias the kernel reported at start (`auxv_bias`), and `ok` when they agree, `MISMATCH` when they do not (compare finding M5). `auxv_bias=- (AT_ENTRY is not this object's)` for any object other than the executable (a library, or the program of `ld.so PROGRAM`), and `- (no AT_ENTRY)` when the kernel passed none |
 | `# size` | the image size, the end of the last loaded byte (`load_end`) and the end of the section header table (`sht_end`) |
 | `# header not in memory` | replaces `# elf`, `# hdr_va` and `# size` when the ELF header was not in RAM (`layout=vmas`), and gives the image size. The `seg` lines then carry only `off`, `filesz` and `va`, taken from the VMAs (`ph=-`) |
-| `seg` | one per `PT_LOAD`: its index among the `PT_LOAD`s, `ph=` its program header number, file offset, sizes, link-time address, flags, run-time range (`va=`), and the file bytes this segment supplies (`carries=`) |
+| `seg` | one per `PT_LOAD`: its index among the `PT_LOAD`s, `ph=` its program header number, file offset, sizes, link-time address, flags, run-time range (`va=`), and the file range of its page-aligned mapping (`carries=`). The segment's own bytes start at `off=`; the bytes from the page start up to `off=` belong to no segment and come from the page cache (`cache` runs with seg `-`, or `gap` when they are not cached) |
 | `vma` | the program's mappings, as in `/proc/PID/maps` |
 | runs | one line per run of bytes with the same source: the file range in `.mem`, the [kind](#kinds-of-bytes), the segment, the virtual range, and the physical range (`-` when there is none, and `- - -` for bytes that no segment maps) |
 | `# total` | the bytes of each kind; they add up to `size` |

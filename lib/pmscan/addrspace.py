@@ -236,12 +236,12 @@ def extent_row(v, text):
         src = "file+anon"               # this VMA has both; the extent does not say which
     where = f"pa {x['target']}" if "pa" in x else x["target"]
     line = (f"{x['start']:012x}-{x['end']:012x} -> {where:29s} {x['count']:6d} x {x['size']:3s} "
-            f"{x['kind']:5s} {x['bits']:10s} {src}")
+            f"{x['kind']:8s} {x['bits']:10s} {src}")       # 8: marker, hwpoison
     return line, dict(x, source=src)
 
 
 # the header of the extent rows, in the columns of extent_row()
-EXTENT_HEAD = f"{'EXTENT (virtual)':25s} -> {'BACKED BY':29s} {'COUNT x SIZE':12s} {'KIND':5s} {'FLAGS':10s} SOURCE"
+EXTENT_HEAD = f"{'EXTENT (virtual)':25s} -> {'BACKED BY':29s} {'COUNT x SIZE':12s} {'KIND':8s} {'FLAGS':10s} SOURCE"
 
 
 # ---------------------------------------------------------------- map PID --elf [OBJ]

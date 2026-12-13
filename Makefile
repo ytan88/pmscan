@@ -2,7 +2,12 @@
 # Copyright (C) 2026 Yiping Tan
 #
 # Build the kernel module (sources in module/) into build/, and run the tests.
-# kbuild's MO= option keeps every generated file out of the source tree.
+# Nothing is written into module/: kbuild's MO= option (kernel 6.13 and later)
+# builds into build/; an older kbuild builds next to the sources, so it is given
+# a tree of symbolic links under build/src instead. Before the module is built,
+# small programs in module/probe/ are compiled against the kernel headers, and
+# the result, build/ms_features.h, tells module/ms_compat.h which kernel APIs
+# this kernel has (docs/kernels.md).
 # Every path is anchored to this Makefile's directory, so `make -f PATH/Makefile`
 # from elsewhere builds and cleans here, and neither TOP, SRC nor BUILD can be
 # redirected from the environment or the command line (clean removes files there).
@@ -34,6 +39,9 @@ $(error pmscan: KDIR must not contain a quote ('))
 endif
 override SRC := $(TOP)module
 override BUILD := $(TOP)build
+override PROBE := $(TOP)module/probe
+override PROBE_OUT := $(BUILD)/probe
+override FEATURES := $(BUILD)/ms_features.h
 # Use the compiler the kernel was built with: the first word of CONFIG_CC_VERSION_TEXT
 # (e.g. x86_64-linux-gnu-gcc-13), when it is installed. That silences kbuild's "compiler
 # differs" warning. Only for a gcc-built kernel (CONFIG_CC_IS_GCC), never a clang-built one;
@@ -41,17 +49,52 @@ override BUILD := $(TOP)build
 KCCNAME := $(shell grep -qs '^CONFIG_CC_IS_GCC=y' '$(KDIR)/.config' && \
 		sed -n 's/^CONFIG_CC_VERSION_TEXT="\([A-Za-z0-9._+-]*\)[ "].*/\1/p' '$(KDIR)/.config')
 KCC   := $(strip $(if $(KCCNAME),$(shell command -v '$(KCCNAME)' 2>/dev/null)))
-KMAKE  = $(MAKE) -C '$(KDIR)' M='$(SRC)' MO='$(BUILD)' $(if $(KCC),CC='$(KCC)')
+# kbuild's MO= (6.13 and later): objects in build/, sources untouched. An older kbuild
+# writes next to the sources, so it gets build/src, a tree of links to module/, and
+# the module is copied up to build/pmscan.ko.
+KB_MO := $(shell grep -qs 'KBUILD_EXTMOD_OUTPUT' '$(KDIR)/Makefile' && echo y)
+ifeq ($(KB_MO),y)
+override KSRC := $(SRC)
+KMAKE  = $(MAKE) -C '$(KDIR)' M='$(SRC)' MO='$(BUILD)' MS_FEATURES_H='$(FEATURES)' \
+		$(if $(KCC),CC='$(KCC)')
+else
+override KSRC := $(BUILD)/src
+KMAKE  = $(MAKE) -C '$(KDIR)' M='$(KSRC)' MS_FEATURES_H='$(FEATURES)' $(if $(KCC),CC='$(KCC)')
+endif
+KMAKE_PROBE = $(MAKE) -k -C '$(KDIR)' M='$(PROBE_OUT)' $(if $(KCC),CC='$(KCC)')
 # kbuild recreates $(BUILD)/source -> module/ on every run (a convenience link, unused
 # by the build); it makes editors show a recursive copy of the tree, so drop it.
 override RMLINK = rm -f '$(BUILD)/source'
 
-all: | $(BUILD)
-	$(KMAKE) modules
+all: features
+	+$(KMAKE) modules
 	@$(RMLINK)
+ifneq ($(KB_MO),y)
+	@cp -f '$(KSRC)/pmscan.ko' '$(BUILD)/pmscan.ko'
+endif
 
 $(BUILD):
 	mkdir -p '$@'
+
+# Which kernel APIs the headers in KDIR have: compile every module/probe/*.c (make -k:
+# all of them, however many fail) and list the ones that compiled in
+# build/ms_features.h. The file is rewritten only when its content changes, so an
+# unchanged result does not rebuild the module. The probe build's output is kept in
+# build/probe/log; it always reports errors, one per API this kernel does not have.
+features: | $(BUILD)
+	@mkdir -p '$(PROBE_OUT)'
+	@rm -f '$(PROBE_OUT)'/*.o '$(PROBE_OUT)'/*.c
+	@cp -f '$(PROBE)'/*.c '$(PROBE_OUT)/'
+	@printf 'obj-m := ms_probe.o\nms_probe-y := %s\n' \
+		'$(patsubst %.c,%.o,$(notdir $(wildcard $(PROBE)/*.c)))' > '$(PROBE_OUT)/Kbuild'
+	+@$(KMAKE_PROBE) modules > '$(PROBE_OUT)/log' 2>&1 || true
+	@'$(TOP)scripts/features.sh' '$(KDIR)' '$(PROBE_OUT)' > '$(FEATURES).tmp'
+	@if cmp -s '$(FEATURES).tmp' '$(FEATURES)'; then rm -f '$(FEATURES).tmp'; \
+		else mv -f '$(FEATURES).tmp' '$(FEATURES)'; fi
+ifneq ($(KB_MO),y)
+	@mkdir -p '$(KSRC)'
+	@ln -sf '$(SRC)'/*.c '$(SRC)'/*.h '$(SRC)/Kbuild' '$(KSRC)/'
+endif
 
 # Everything .gitignore lists except editor files (.vscode/, .idea/, .cache/, ...) and
 # the output of ./pmscan extract: build output, test programs, Python caches.
@@ -71,13 +114,13 @@ distclean: clean
 	rm -rf '$(TOP)pmscan_output'
 
 # Extra warnings; add C=2 for sparse if installed (sudo apt install sparse)
-check: | $(BUILD)
-	$(KMAKE) W=1 modules
+check: features
+	+$(KMAKE) W=1 modules
 	@$(RMLINK)
 
 # build/compile_commands.json for clangd / VS Code (clangd looks in build/ automatically)
 compdb: all
-	$(KMAKE) compile_commands.json
+	+$(KMAKE) compile_commands.json
 	@$(RMLINK)
 
 load: all
@@ -100,4 +143,4 @@ test:
 	$(MAKE) -C '$(TOP)tests' B=build
 	cd '$(TOP)' && python3 -I -m unittest discover -s tests
 
-.PHONY: all clean distclean check compdb load unload log unit test
+.PHONY: all features clean distclean check compdb load unload log unit test

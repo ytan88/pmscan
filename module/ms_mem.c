@@ -23,8 +23,7 @@
 #include <linux/slab.h>
 #include <linux/fs.h>
 #include <linux/kdev_t.h>
-#include <linux/swap.h>		/* must precede leafops.h (SWP_HWPOISON) */
-#include <linux/leafops.h>
+#include <linux/swap.h>
 #include <linux/xarray.h>
 #include <linux/uaccess.h>
 
@@ -62,7 +61,7 @@ bool ms_vma_readable(struct vm_area_struct *vma)
 		return true;			/* memfd, /dev/shm, tmpfs, shared anonymous */
 	if (IS_DAX(inode))
 		return false;
-	return f->f_mapping->a_ops && f->f_mapping->a_ops->read_folio;
+	return ms_aops_readable(f->f_mapping->a_ops);
 }
 
 /* ------------------------------------------------------------ one frame */
@@ -98,7 +97,7 @@ static int ms_frame_try(struct mm_struct *mm, struct vm_area_struct *vma,
 			unsigned long va, void *buf, unsigned long *pfnp, u8 *flp)
 {
 	pte_t *ptep = NULL, pte = __pte(0);
-	struct folio *folio;
+	ms_folio_t *folio;
 	struct page *page;
 	unsigned long pfn;
 	pgd_t *pgdp, pgd;
@@ -146,10 +145,13 @@ static int ms_frame_try(struct mm_struct *mm, struct vm_area_struct *vma,
 		pfn = pmd_pfn(pmd) + ((va & ~PMD_MASK) >> PAGE_SHIFT);
 		fl = MS_FR_HUGE | (pmd_write(pmd) ? MS_FR_WRITE : 0) |
 		     (pmd_dirty(pmd) ? MS_FR_DIRTY : 0);
-		if (pmd_special(pmd)) {
-			kind = ms_pmd_special_is_zero(vma) ? MS_PG_ZERO : MS_PG_NOREAD;
-			if (kind == MS_PG_ZERO)
-				*pfnp = pfn;
+		if (ms_pmd_is_zero(pmd, vma)) {
+			*pfnp = pfn;
+			kind = MS_PG_ZERO;
+			goto unlock;
+		}
+		if (ms_pmd_special(pmd)) {
+			kind = MS_PG_NOREAD;	/* a pfnmap: no page to pin */
 			goto unlock;
 		}
 	} else if (pmd_bad(pmd)) {
@@ -163,9 +165,9 @@ static int ms_frame_try(struct mm_struct *mm, struct vm_area_struct *vma,
 			goto unlock;
 		}
 		if (!pte_present(pte)) {
-			const softleaf_t e = softleaf_from_pte(pte);
+			const ms_leaf_t e = ms_leaf_from_pte(pte);
 
-			if (softleaf_is_swap(e))
+			if (ms_leaf_is_swap(e))
 				kind = MS_PG_SWAP;
 			/*
 			 * A uffd-wp marker is a missing page that was write-protected:
@@ -173,8 +175,8 @@ static int ms_frame_try(struct mm_struct *mm, struct vm_area_struct *vma,
 			 * after the poison and guard bits, which win), so the process
 			 * reads the file's page there, or zeros if anonymous.
 			 */
-			else if (softleaf_is_uffd_wp_marker(e) && !softleaf_is_poison_marker(e) &&
-				 !softleaf_is_guard_marker(e))
+			else if (ms_leaf_is_uffd_wp_marker(e) && !ms_leaf_is_poison_marker(e) &&
+				 !ms_leaf_is_guard_marker(e))
 				kind = MS_PG_NOPTE;
 			else
 				kind = MS_PG_OTHER;
@@ -198,17 +200,17 @@ static int ms_frame_try(struct mm_struct *mm, struct vm_area_struct *vma,
 		kind = MS_PG_NOREAD;
 		goto unlock;
 	}
-	folio = page_folio(page);
-	if (!folio_try_get(folio)) {
+	folio = ms_folio(page);
+	if (!ms_folio_try_get(folio)) {
 		rcu_read_unlock();
 		return -EAGAIN;		/* being freed, or frozen for split/migration */
 	}
-	changed = page_folio(page) != folio ||
+	changed = ms_folio(page) != folio ||
 		  pmd_val(pmdp_get_lockless(pmdp)) != pmd_val(pmd) ||
 		  (ptep && pte_val(ptep_get(ptep)) != pte_val(pte));
 	rcu_read_unlock();
 	if (changed) {
-		folio_put(folio);
+		ms_folio_put(folio);
 		return -EAGAIN;
 	}
 
@@ -224,9 +226,10 @@ static int ms_frame_try(struct mm_struct *mm, struct vm_area_struct *vma,
 	 * vm_insert_page() in its file's VMA, or another file's page) is not
 	 * what the VMA's file holds: not read. folio->mapping is only compared.
 	 */
-	if (folio_test_anon(folio))
+	if (ms_folio_anon(folio))
 		kind = MS_PG_ANON;
-	else if (vma->vm_file ? folio->mapping == vma->vm_file->f_mapping : !folio->mapping)
+	else if (vma->vm_file ? ms_folio_mapping(folio) == vma->vm_file->f_mapping :
+				!ms_folio_mapping(folio))
 		kind = MS_PG_FILE;
 	else
 		kind = MS_PG_NOREAD;
@@ -238,7 +241,7 @@ static int ms_frame_try(struct mm_struct *mm, struct vm_area_struct *vma,
 			kind = MS_PG_NOREAD;	/* uncorrectable memory error */
 		kunmap_local(src);
 	}
-	folio_put(folio);
+	ms_folio_put(folio);
 	if (kind != MS_PG_NOREAD)
 		*pfnp = pfn;		/* the frame only for FILE/ANON (and ZERO above) */
 	if (flp)
@@ -345,15 +348,15 @@ unsigned long ms_vma_anon_pages(struct mm_struct *mm, struct vm_area_struct *vma
 static int ms_frame_cache(struct address_space *mapping, pgoff_t index, void *buf,
 			  unsigned long *pfn)
 {
-	struct folio *folio = filemap_get_folio(mapping, index);
+	ms_folio_t *folio = ms_filemap_get(mapping, index);
 	struct page *page;
 	int ret = 0;
 	void *src;
 
-	if (IS_ERR(folio))
+	if (!folio)
 		return 0;			/* not cached (or a shmem swap entry) */
-	if (folio_test_uptodate(folio)) {
-		page = folio_file_page(folio, index);
+	if (ms_folio_uptodate(folio)) {
+		page = ms_folio_file_page(folio, index);
 		ret = PageHWPoison(page) ? -EIO : 1;
 		if (ret > 0 && buf) {
 			src = kmap_local_page(page);
@@ -366,7 +369,7 @@ static int ms_frame_cache(struct address_space *mapping, pgoff_t index, void *bu
 		else if (buf)
 			memset(buf, 0, PAGE_SIZE);	/* memory error: zeros */
 	}
-	folio_put(folio);
+	ms_folio_put(folio);
 	return ret;
 }
 

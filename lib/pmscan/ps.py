@@ -222,10 +222,13 @@ class Snapshot:
         return out
 
     def _orphan_mms(self):
-        """mms on an MGLRU or swap list without a task, seen in two `xcheck` runs."""
+        """mms on an MGLRU or swap list without a task, seen in two `xcheck` runs. The module lists
+        at most 20 per walk (`count=` says how many there are): the rest is counted in orphan_more."""
         def find(x):
             return {(a, d.get("mm")): dict(d, walk=a) for a, b, lst, _ in x["diffs"]
                     if b == "tasks" and a in ("lru", "swap") for d in lst}
+        self.orphan_more = sum(max(0, (n or 0) - len(lst)) for a, b, lst, n in self.xcheck["diffs"]
+                               if b == "tasks" and a in ("lru", "swap"))
         first = find(self.xcheck)
         if not first:
             return []
@@ -329,8 +332,8 @@ def _uptime():
     return f"{d} d {h} h" if d else f"{h} h {m} min" if h else f"{m} min"
 
 
-def _started(start_ns):
-    t = start_wall(start_ns)
+def _started(start_ns, pid=None):
+    t = start_wall(start_ns, pid)
     if t is None:
         return "?"
     lt, now = time.localtime(t), time.localtime()
@@ -361,8 +364,12 @@ def header(s, k):
     out.append(f"processes  {len(s.rows)} ({thr:,} threads); "
                f"{s.summary.get('kthreads_skipped', 0)} kernel threads not listed")
     if s.truncated:
-        out.append("  ! TRUNCATED: the task walk stopped at the module's max_entries, so processes are missing "
-                   "(reload it with more: sudo scripts/load.sh max_entries=16384)")
+        if "max_entries" in str(s.summary.get("truncated")):
+            out.append("  ! TRUNCATED: the task walk stopped at the module's max_entries, so processes are missing "
+                       "(reload it with more: sudo scripts/load.sh max_entries=16384)")
+        else:
+            out.append("  ! TRUNCATED: the module's response was cut at its size limit, so processes are missing "
+                       "(the task list is too long for one read; max_entries would not help)")
     u = s.unique_rows()
     rss = sum(r.kib("rss") for r in u)
     swap = sum(r.kib("swap") for r in u)
@@ -401,7 +408,9 @@ def cross_view_line(s):
     if s.unlisted:
         parts.append(f"{len(s.unlisted)} process(es) missing from the /proc listing")
     if s.orphan_mms:
-        parts.append(f"{len(s.orphan_mms)} mm(s) on a kernel list without a task")
+        more = getattr(s, "orphan_more", 0)
+        parts.append(f"{len(s.orphan_mms)} mm(s) on a kernel list without a task"
+                     + (f" ({more} more on a list the module cut at 20 entries)" if more else ""))
     return "HIDDEN: " + "; ".join(parts)
 
 
@@ -483,7 +492,7 @@ def process_table(rows, args):
         row = [r.pid, r.ppid, safe(r.user), r.t.num("thr"), mem(r, "rss"), mem(r, "swap"),
                "-" if r.vmas is None else r.vmas]
         if args.long:
-            row += [mem(r, "vsz"), mem(r, "anon"), mem(r, "file"), mem(r, "shmem"), _started(r.start), r.flags]
+            row += [mem(r, "vsz"), mem(r, "anon"), mem(r, "file"), mem(r, "shmem"), _started(r.start, r.pid), r.flags]
         if args.kernel:
             row += [r.t.get("mm", "?"), r.t.get("pgd", "?"), r.t.get("pgd_pa", "?")]
         row += ["  " * r.depth + safe(r.comm), _exe_cell(r.exe_shown, args.verbose)]

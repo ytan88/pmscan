@@ -32,7 +32,10 @@ pmscan directory.
 | `! TRUNCATED: ...` (`ps`) | the task walk reached the module's `max_entries`, so processes are missing (exit status 3) | `sudo scripts/load.sh max_entries=16384` |
 | `incomplete: ...` (`map`); `the module's output was cut short` (`libs`, `extract`) | the module had to cut its response about the process short; the results are partial (exit status 3) | run again; the reason names what was cut |
 | `init_mm unresolved` (`ps`) | the module could not find or validate `init_mm`, so the swap walk is unavailable | load with `sudo scripts/load.sh`, which passes its address; the kernel log says why ([below](#kernel-log)) |
-| `make`: `/lib/modules/.../build: No such file or directory` | kernel headers missing | `sudo apt install linux-headers-$(uname -r)` |
+| `make`: `/lib/modules/.../build: No such file or directory` | kernel headers missing | `sudo apt install linux-headers-$(uname -r)`; on RHEL 9 `sudo dnf install kernel-devel-$(uname -r)` ([per distribution](kernels.md#build-tools-per-distribution)) |
+| `make`: `/bin/sh: 1: gcc-12: not found` (any `gcc-N`) | the kernel headers call for the compiler the kernel was built with | `sudo apt install gcc-N` |
+| `make`: `#error pmscan: build with the top-level Makefile: it probes the kernel's API first` | kbuild was run on `module/` directly, without the probe step | run `make` in the pmscan directory |
+| `make`: `error: implicit declaration of function '...'`, `has no member named '...'`, `ERROR: modpost: "..." undefined!` | a kernel that changed an interface the module has no probe for yet | see [kernels](kernels.md#when-the-build-fails) |
 | `make`: `pmscan: the path to this directory must not contain spaces: move or rename it` (also: `... a quote (')`, `cannot find this Makefile's own directory (a space in its path?)`) | the checkout's path has a space or a single quote, which the build cannot handle safely | move or rename the directory |
 | `make`: `pmscan: MAKEFILE_LIST must not be set on the command line or in the environment` (`tests/Makefile: ...` from `make -C tests`) / `pmscan: KDIR must not contain a quote (')` | `MAKEFILE_LIST` was given to `make` (it would point the paths `make clean` removes at another directory), or `KDIR` has a single quote | leave `MAKEFILE_LIST` out; give a `KDIR` without a quote |
 | `load.sh: run as root (sudo)` | `scripts/load.sh` without `sudo` | `sudo scripts/load.sh` |
@@ -66,3 +69,5 @@ the kernel log` when there are none. The lines that point to a problem:
 | `init_mm/mmlist_lock not resolved (N): swap walker and init_mm anchor disabled` | the result of any of the above: everything works except the swap walk and the `init_mm` anchor (`ps` shows `init_mm unresolved`) |
 | `max_entries must be in [16, 1048576]` | the module refused a `max_entries` value |
 | `init_mm.mmlist looks inconsistent (racing update?)` | harmless: the list of processes with swapped-out memory changed while the module checked it; `init_mm` is still accepted |
+| `huge_zero_pfn not resolved: the huge zero folio is told apart by its special bit only` | the optional fourth symbol was neither passed nor found. Everything works; on a kernel before 6.13 the huge zero folio then counts as an ordinary 2M page ([kernels](kernels.md#what-an-older-kernel-cannot-show)) |
+| `huge_zero_pfn_addr disagrees with kallsyms: ignored` / `huge_zero_pfn_addr rejected: not that symbol's address (kallsyms)` | the `huge_zero_pfn` address `load.sh` passed failed its checks; the module goes on without it, as above |

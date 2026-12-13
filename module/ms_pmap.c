@@ -28,9 +28,8 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/string.h>
-#include <linux/swap.h>		/* must precede leafops.h (SWP_HWPOISON) */
+#include <linux/swap.h>
 #include <linux/xarray.h>
-#include <linux/leafops.h>
 #include <asm/cpufeature.h>
 
 #include "pmscan.h"
@@ -53,16 +52,13 @@
 /* Same order as get_vma_name(). Returns NULL for a plain anonymous mapping. */
 static const char *ms_vma_name(struct vm_area_struct *vma, char *buf, size_t len)
 {
-	const struct anon_vma_name *anon = NULL;
+	const char *anon = ms_vma_anon_name(vma);	/* what anon_vma_name() returns */
 
-#ifdef CONFIG_ANON_VMA_NAME
-	anon = vma->anon_name;		/* what anon_vma_name() returns; mmap_lock held */
-#endif
 	if (vma->vm_file) {
 		char *p;
 
 		if (anon) {
-			snprintf(buf, len, "[anon_shmem:%s]", anon->name);
+			snprintf(buf, len, "[anon_shmem:%s]", anon);
 			return buf;
 		}
 		p = d_path(file_user_path(vma->vm_file), buf, len);
@@ -80,7 +76,7 @@ static const char *ms_vma_name(struct vm_area_struct *vma, char *buf, size_t len
 	if (vma_is_initial_stack(vma))
 		return "[stack]";
 	if (anon) {
-		snprintf(buf, len, "[anon:%s]", anon->name);
+		snprintf(buf, len, "[anon:%s]", anon);
 		return buf;
 	}
 	return NULL;
@@ -214,7 +210,7 @@ static void ms_pmap_emit(struct ms_ptw *w, const struct ms_ext *x)
 		snprintf(target, sizeof(target), "swap:%u:%#lx", x->swap_type, x->pfn);
 		break;
 	default:
-		strscpy(target, "-");
+		strscpy(target, "-", sizeof(target));
 		break;
 	}
 
@@ -241,17 +237,17 @@ static unsigned long ms_vma_private(struct mm_struct *mm, struct vm_area_struct 
 static unsigned long ms_shmem_swapped(struct address_space *mapping, pgoff_t start, pgoff_t end)
 {
 	XA_STATE(xas, &mapping->i_pages, start);
-	struct folio *folio;
 	unsigned long n = 0;
 	pgoff_t max = end - 1;
+	void *entry;
 
 	if (end <= start)
 		return 0;
 	rcu_read_lock();
-	xas_for_each(&xas, folio, max) {
-		if (xas_retry(&xas, folio))
+	xas_for_each(&xas, entry, max) {
+		if (xas_retry(&xas, entry))
 			continue;
-		if (xa_is_value(folio))
+		if (xa_is_value(entry))
 			n += 1UL << xas_get_order(&xas);
 		if (xas.xa_index == max)
 			break;
@@ -554,18 +550,18 @@ static void ms_pt_level(struct seq_file *m, const char *name, unsigned long idx,
 }
 
 /* A non-present PTE or PMD entry, by its software type. */
-static void ms_vtop_softleaf(struct seq_file *m, const char *level, softleaf_t e)
+static void ms_vtop_softleaf(struct seq_file *m, const char *level, ms_leaf_t e)
 {
-	if (softleaf_is_swap(e))
+	if (ms_leaf_is_swap(e))
 		seq_printf(m, "leaf level=%s kind=swap type=%u offset=%#lx\n",
 			   level, swp_type(e), swp_offset(e));
 	else
 		seq_printf(m, "leaf level=%s kind=%s\n", level,
-			   softleaf_is_migration(e) ? "migration" :
-			   softleaf_is_device_private(e) || softleaf_is_device_exclusive(e) ?
+			   ms_leaf_is_migration(e) ? "migration" :
+			   ms_leaf_is_device_private(e) || ms_leaf_is_device_exclusive(e) ?
 			   "device" :
-			   softleaf_is_hwpoison(e) ? "hwpoison" :
-			   softleaf_is_marker(e) ? "marker" : "other");
+			   ms_leaf_is_hwpoison(e) ? "hwpoison" :
+			   ms_leaf_is_marker(e) ? "marker" : "other");
 }
 
 /* The frame behind @pfn, pinned as in ms_mem.c. RCU read lock held; drops it. */
@@ -575,7 +571,7 @@ static void ms_vtop_frame(struct seq_file *m, struct vm_area_struct *vma,
 {
 	struct page *page = pfn_to_online_page(pfn);
 	phys_addr_t pa = PFN_PHYS(pfn) + (addr & ~PAGE_MASK);
-	struct folio *folio;
+	ms_folio_t *folio;
 	bool changed, same = false, nofile = false;
 	int mapcount, refcount;
 	unsigned long index;
@@ -591,24 +587,24 @@ static void ms_vtop_frame(struct seq_file *m, struct vm_area_struct *vma,
 		seq_printf(m, "frame pa=%pa kind=nopage\n", &pa);
 		return;
 	}
-	folio = page_folio(page);
-	if (!folio_try_get(folio)) {
+	folio = ms_folio(page);
+	if (!ms_folio_try_get(folio)) {
 		rcu_read_unlock();
 		seq_printf(m, "frame pa=%pa kind=busy\n", &pa);
 		return;
 	}
-	changed = page_folio(page) != folio ||
+	changed = ms_folio(page) != folio ||
 		  pmd_val(pmdp_get_lockless(pmdp)) != pmd_val(pmd) ||
 		  (ptep && pte_val(ptep_get(ptep)) != pte_val(pte));
 	rcu_read_unlock();
 	if (changed) {
-		folio_put(folio);
+		ms_folio_put(folio);
 		seq_printf(m, "frame pa=%pa kind=busy\n", &pa);
 		return;
 	}
-	if (folio_test_anon(folio)) {
+	if (ms_folio_anon(folio)) {
 		kind = "anon";
-	} else if (!folio->mapping) {
+	} else if (!ms_folio_mapping(folio)) {
 		/*
 		 * No address_space: a kernel page. The [vdso] (kernel image
 		 * data, vdso_fault()), or a page a driver inserted with
@@ -621,12 +617,12 @@ static void ms_vtop_frame(struct seq_file *m, struct vm_area_struct *vma,
 	} else {
 		kind = "file";
 		/* compare only: mapping->host is never dereferenced */
-		same = vma->vm_file && folio->mapping == vma->vm_file->f_mapping;
+		same = vma->vm_file && ms_folio_mapping(folio) == vma->vm_file->f_mapping;
 	}
-	mapcount = folio_mapcount(folio);
-	refcount = folio_ref_count(folio) - 1;		/* our pin not counted */
-	index = folio->index + folio_page_idx(folio, page);
-	folio_put(folio);
+	mapcount = ms_folio_mapcount(folio);
+	refcount = ms_folio_refcount(folio) - 1;	/* our pin not counted */
+	index = ms_folio_page_index(folio, page);
+	ms_folio_put(folio);
 	seq_printf(m, "frame pa=%pa kind=%s mapcount=%d refcount=%d", &pa, kind, mapcount, refcount);
 	if (!nofile)
 		seq_printf(m, " index=%lu same_file=%d", index, same);
@@ -647,7 +643,7 @@ static void ms_vtop_walk(struct seq_file *m, struct mm_struct *mm,
 	/* 4-level paging folds the P4D into the PGD: pgd_none() is then always 0 */
 	top_none = l5 ? pgd_none(pgd) : p4d_none(p4dp_get(p4d_offset(pgdp, addr)));
 	ms_pt_level(m, "PGD", pgd_index(addr), pgdp, pgd_val(pgd), !top_none, 0);
-#ifdef CONFIG_MITIGATION_PAGE_TABLE_ISOLATION
+#ifdef MS_PTI
 	if (boot_cpu_has(X86_FEATURE_PTI)) {
 		pgd_t *upgdp = kernel_to_user_pgdp(pgdp);
 		phys_addr_t upa = __pa(kernel_to_user_pgdp(mm->pgd)), epa = __pa(upgdp);
@@ -701,7 +697,7 @@ static void ms_vtop_walk(struct seq_file *m, struct mm_struct *mm,
 	}
 	if (!pmd_present(pmd)) {
 		rcu_read_unlock();
-		ms_vtop_softleaf(m, "PMD", softleaf_from_pmd(pmd));	/* migration, device */
+		ms_vtop_softleaf(m, "PMD", ms_leaf_from_pmd(pmd));	/* migration, device */
 		return;
 	}
 	if (pmd_leaf(pmd)) {
@@ -709,10 +705,10 @@ static void ms_vtop_walk(struct seq_file *m, struct mm_struct *mm,
 		phys_addr_t pa = PFN_PHYS(pfn) + (addr & ~PAGE_MASK);
 
 		seq_printf(m, "leaf level=PMD kind=huge2m pfn=%#lx pa=%pa\n", pfn, &pa);
-		if (pmd_special(pmd)) {
+		if (ms_pmd_is_zero(pmd, vma) || ms_pmd_special(pmd)) {
 			rcu_read_unlock();
 			seq_printf(m, "frame pa=%pa kind=%s\n", &pa,
-				   ms_pmd_special_is_zero(vma) ? "zero" : "special");
+				   ms_pmd_is_zero(pmd, vma) ? "zero" : "special");
 			return;
 		}
 		ms_vtop_frame(m, vma, addr, pfn, pmdp, pmd, NULL, __pte(0));
@@ -732,7 +728,7 @@ static void ms_vtop_walk(struct seq_file *m, struct mm_struct *mm,
 		return;
 	}
 	if (!pte_present(pte)) {
-		softleaf_t e = softleaf_from_pte(pte);
+		ms_leaf_t e = ms_leaf_from_pte(pte);
 
 		rcu_read_unlock();
 		ms_vtop_softleaf(m, "PTE", e);

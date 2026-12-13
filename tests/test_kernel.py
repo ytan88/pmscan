@@ -293,7 +293,7 @@ class PageKinds(unittest.TestCase):
         """A busy page read again is plain data, not a page brought back in."""
         proc, t = proc_of(pages={0x400000: "file"})
         vma = proc.vma_at(0x400000)
-        busy = K.Page(0x400000, 0, 0, vma.ino, 0, "busy", bytes(K.PAGE))
+        busy = K.Page(0x400000, 0, 0, vma.ino, O._dev_number(vma.dev), "busy", bytes(K.PAGE))  # names the file
         kind, data, back = O._source(proc, busy, 0x400000, 0, vma.dev, vma.ino, True)
         self.assertEqual((kind, data[:1], back), ("file", b"\x42", 0))
 

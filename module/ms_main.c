@@ -41,6 +41,10 @@ unsigned long ms_param_swapper_pgd;
 module_param_named(swapper_pgd_addr, ms_param_swapper_pgd, ulong, 0400);
 MODULE_PARM_DESC(swapper_pgd_addr, "Address of init_top_pgt/swapper_pg_dir, validates init_mm");
 
+unsigned long ms_param_huge_zero_pfn;
+module_param_named(huge_zero_pfn_addr, ms_param_huge_zero_pfn, ulong, 0400);
+MODULE_PARM_DESC(huge_zero_pfn_addr, "Address of huge_zero_pfn (from /proc/kallsyms), tells the huge zero folio from a 2M page");
+
 static int __init ms_init(void)
 {
 	int ret;

@@ -707,6 +707,10 @@ class Libs:
         if not self.lm.namespaces or p is None or not (p.elf and p.elf.ok) or p.partial or None in p.elf.needed:
             return out
         needed = {n for n in p.elf.needed if n}
+        if not needed:
+            # no DT_NEEDED: nothing ends the preloads, so a dlopen()ed object (a static-pie program's
+            # NSS or gconv module, say) would look like one. A static program ignores LD_PRELOAD.
+            return out
         info = []                       # (object, its file names, its link_map names) in link_map order
         for ent in self.lm.namespaces[0][1:]:
             o = self.objs.by_dynamic(ent.l_ld)
@@ -1039,7 +1043,8 @@ class Libs:
         c.summary = ", ".join(dict.fromkeys(what)) if what else (
             "none" + ("" if why != "unreachable" else "; /etc/ld.so.preload not reachable"))
         if why == "unreachable":
-            self.res.not_checked("L3", "", "the process's root is not reachable (/etc/ld.so.preload)")
+            self.res.not_checked("L3", "", "/etc/ld.so.preload is not readable" if self.proc.root.reachable else
+                                 "the process's root is not reachable (/etc/ld.so.preload)")
 
     def soname_twins(self):
         """[(a, b)]: two files with one SONAME in one link_map namespace, @a a start-up object
@@ -1285,7 +1290,11 @@ class Libs:
                 cands = self.expand_dst(d, origin) if origin or "ORIGIN" not in d else []
                 for d2 in dict.fromkeys(cands):
                     shown = d if d2 == d else f"{d} ({d2})"
-                    if not d2.startswith("/") or (os.path.normpath(d2).rstrip("/") + "/").startswith(TMP_DIRS):
+                    norm = os.path.normpath(d2).rstrip("/") + "/" if d2.startswith("/") else ""
+                    if norm.startswith("/tmp/.mount_") and _own_mount(root, norm, "/tmp"):
+                        self.res.note("L4", o.path, f"{o.label} has {tag} {shown}, in an AppImage mount.")
+                        continue        # an AppImage's own files (R5): the place is judged by its owner
+                    if not d2.startswith("/") or norm.startswith(TMP_DIRS):
                         bad = True
                         self.res.finding("L4", o.path, f"{o.label} has {tag} {shown}, an unusual directory "
                                          "to search for libraries.")
@@ -1321,7 +1330,8 @@ class Libs:
             if o.is_vdso or not o.path.startswith("/") or o.memfd:
                 continue
             f = self.proc.mapped_file(o.vmas[0])
-            want = self.dpkg.md5(o.path)
+            inside = in_root(self.proc.root, o.path)        # the package database names files from its root
+            want = self.dpkg.md5(inside)
             if want is None:
                 unowned += 1
                 self.res.note("L5", o.path, f"{o.path} belongs to no package.")
@@ -1340,7 +1350,7 @@ class Libs:
             if h.hexdigest() != want:
                 if o.deleted and self.replacement(o.path, o.elf.soname if o.elf and o.elf.ok else None) == "package":
                     continue
-                self.res.finding("L5", o.path, f"{o.path} differs from its package ({self.dpkg.owner(o.path)}): "
+                self.res.finding("L5", o.path, f"{o.path} differs from its package ({self.dpkg.owner(inside)}): "
                                  "md5 does not match the package database.",
                                  hint="A file modified on disk (or in the page cache) is invisible to M1.")
             else:
@@ -1505,7 +1515,7 @@ class Libs:
                 a[name] = next(iter(vals)) if len(vals) == 1 else frozenset(vals)
                 if any(s.type == E.STT_GNU_IFUNC for s in syms):
                     fi.add(name)
-            if e.type == E.ET_EXEC:
+            if e.type == E.ET_EXEC or o is self.program:     # a PIE can have them too (RHEL 9's sshd)
                 canon[id(e)] = {s.name: s.value for s in e.dynsyms if not s.defined and s.value and s.name}
         any_ifunc = set().union(*ifunc.values()) if ifunc else set()
         return GotRules(addrs, ifunc, canon, any_ifunc)
@@ -1576,7 +1586,7 @@ class Libs:
             return True
         if t.is_vdso and name in any_ifunc:
             return True
-        if rtype == "GLOB_DAT" and canon.get(id(t.elf), {}).get(name) == val:
+        if rtype == "GLOB_DAT" and canon.get(id(t.elf), {}).get(name) == val - t.bias:
             return True
         return False
 
@@ -1615,6 +1625,8 @@ class Libs:
                     continue
                 at = o.rt(r.offset)
                 if not o.file_mapped(at, 8):
+                    if not unmapped:
+                        unmapped_at = at
                     unmapped += 1
                     continue
                 val = self.proc.word(at, 8, f"GOT of {o.label}")
@@ -1671,7 +1683,10 @@ class Libs:
             if unread:
                 self.res.not_checked("M2", o.label, self.unread(plural(unread, "GOT slot"), ulo, uhi))
             if unmapped:
-                self.res.not_checked("M2", o.label, f"{plural(unmapped, 'GOT slot')} not mapped from its file")
+                self.res.finding("M2", o.path, f"{o.label}: {plural(unmapped, 'GOT slot')} from {unmapped_at:#x} on "
+                                 f"not mapped from its file but by {self.describe(unmapped_at)}: the GOT was "
+                                 "replaced, which is how a hook hides from a comparison with the file.",
+                                 where=f"{unmapped_at:#x}")
             if partial:
                 self.res.not_checked("M2", o.label, f"{plural(partial, 'GOT slot')}: the symbols of an object "
                                      "are not fully known (its header was rebuilt from memory with holes)")
@@ -1774,12 +1789,12 @@ class Libs:
                 continue
             e = o.elf
             n += 1
-            self._structure(o)
             if o.src != "file":
                 why = getattr(o, "not_read", None) or (None if o.memfd else NOT_COPIED)
                 if why:
                     self.res.not_checked("M4", o.label, f".dynamic not compared with the file: {why}")
                 continue
+            self._structure(o)          # file headers only: ones rebuilt from memory may be cut by a hole
             p = e.phdr(E.PT_DYNAMIC)
             va = o.rt(p.vaddr)
             if p.filesz and not o.file_mapped(va, min(p.filesz, 1 << 16)):
@@ -1930,7 +1945,10 @@ class Libs:
             ph = next((p for p in e.loads if p.vaddr <= lo_l < p.vaddr + p.memsz), None)
             fhi = min(hi_l, ph.vaddr + ph.filesz) if ph else hi_l
             if fhi > lo_l and not o.file_mapped(o.rt(lo_l), fhi - lo_l, cap=RELRO_CAP):
-                self.res.not_checked("M6", o.label, f"RELRO at {o.rt(lo_l):#x} is not mapped from its file")
+                va = o.rt(lo_l)
+                self.res.finding("M6", o.path, f"{o.label}: its RELRO data at {va:#x} is not mapped from its file "
+                                 f"but by {self.describe(va)}: the read-only data was replaced, which is how a "
+                                 "hook hides from a comparison with the file.", where=f"{va:#x}")
                 continue
             if ph and fhi > lo_l and ph.offset + (fhi - ph.vaddr) > e.size and e.size < (o.size or 0):
                 self.res.not_checked("M6", o.label, f"its RELRO lies past the first {size(e.size)} of the file, "
@@ -1993,8 +2011,9 @@ class Libs:
                     bad.append((r.offset, 8, f"pointer to {s.name} is {val:#x} -> {self.describe(val)}, "
                                 "not a definition of it"))
         # ld.so, and the start-up code of a static program, write their own RELRO data
-        # (_rtld_global_ro, tunables) before it is protected: only relocations are compared there
-        if not (o is self.loader or (o is self.program and not e.interp)):
+        # (_rtld_global_ro, tunables) before it is protected: only relocations are compared there.
+        # So does a copy of ld.so that a static program's dlopen() loaded as a library.
+        if not (o is self.loader or (o is self.program and not e.interp) or _loader_file(e)):
             i = 0
             size_ = hi - lo
             while i < size_:
@@ -2086,9 +2105,16 @@ class Libs:
                 if o.is_vdso:
                     continue
                 lo, hi = self.extent(o)
-                if lo < v.end and v.start < hi:
-                    cache[key] = f"lies inside the image of {o.label} ({lo:x}-{hi:x})"
-                    break
+                if not (lo < v.end and v.start < hi):
+                    continue
+                # A hole between two PT_LOADs is unmapped, and the kernel gives it to any mmap that
+                # fits (glibc 2.35's ld.so has a one-page hole): only a region on a segment counts.
+                if self.laid_out(o) and not any(o.rt(p.vaddr & ~0xFFF) < v.end and
+                                                v.start < o.rt((p.vaddr + p.memsz + 0xFFF) & ~0xFFF)
+                                                for p in o.elf.loads):
+                    continue
+                cache[key] = f"lies inside the image of {o.label} ({lo:x}-{hi:x})"
+                break
             else:
                 if self.head(v.start) == b"\x7fELF":
                     cache[key] = "starts with an ELF header"
@@ -2278,6 +2304,20 @@ class Libs:
         def odd(v):
             return self._not_jit_code(v) if id(v) in anonx or id(v) in shm else None
 
+        def unknown(v):
+            # a second mapping of a known file whose loader view is not readable: C2 could not tell
+            # either, and reports it as not checked
+            return (id(v) not in anonx and id(v) not in shm and id(v) not in self._bad_orphans
+                    and not self._c2_own(v))
+
+        def report(tid, v, text, where):
+            if unknown(v):
+                self.res.not_checked("C4", v.path or v.name or "", f"thread {tid} is in {region(v)}, a second "
+                                     f"mapping of {self.objs.of_file(v.dev, v.ino)[0].label}; whether the loader "
+                                     "knows that file is unknown (link_map not readable)")
+            else:
+                self.res.add("C4", sev(v), v.path or v.name or "anon", text + tail(v), where=where)
+
         def sev(v):
             # R4: JIT code is a note; a region inside an image or with an ELF header stays a finding,
             # and so does a patched copy of a library
@@ -2338,8 +2378,7 @@ class Libs:
                 continue
             v = where(ip)
             if v is not None:
-                self.res.add("C4", sev(v), v.path or v.name or "anon", f"thread {tid} is executing in {region(v)} "
-                             f"(ip {ip:#x}){tail(v)}", where=f"{ip:#x}")
+                report(tid, v, f"thread {tid} is executing in {region(v)} (ip {ip:#x})", f"{ip:#x}")
                 continue
             sv = self.vma_at(sp) if sp else None
             stack = self.proc.read(sp, min(512, sv.end - sp), f"stack of thread {tid}") if sv else None
@@ -2351,9 +2390,8 @@ class Libs:
                 val = int.from_bytes(stack[i:i + word], "little")
                 v = where(val)
                 if v is not None:
-                    self.res.add("C4", sev(v), v.path or v.name or "anon", f"thread {tid} has a return address "
-                                 f"into {region(v)} near the top of its stack ({val:#x} at sp+{i:#x}){tail(v)}",
-                                 where=f"{val:#x}")
+                    report(tid, v, f"thread {tid} has a return address into {region(v)} near the top of its "
+                           f"stack ({val:#x} at sp+{i:#x})", f"{val:#x}")
                     break
         if unreadable:
             self.res.not_checked("C4", "", f"the registers of {plural(unreadable, 'thread')} are not readable "
@@ -2689,14 +2727,26 @@ def ref_vdso(cls, machine):
     return _REF_VDSO[key]
 
 
-def start_wall(start_ns):
-    """A start time in ns since boot (the module's `start=`) as wall-clock seconds, or None."""
+def start_wall(start_ns, pid=None):
+    """A start time in ns since boot (the module's `start=`) as wall-clock seconds, or None.
+
+    The kernel's boot time (btime) is today's clock minus the time since boot: when the clock was
+    set forward since the process started (a virtual machine paused and resumed, a clock
+    correction), it names a start that is too late, and a file changed in between (a package
+    upgrade) looks older than the process. The process's /proc directory is stamped, by the clock
+    of that moment, no earlier than the process started: when its time is earlier, it is used."""
     try:
         with open("/proc/stat") as f:
             btime = next(int(l.split()[1]) for l in f if l.startswith("btime "))
-        return btime + start_ns / 1e9
+        t = btime + start_ns / 1e9
     except (OSError, StopIteration, ValueError):
         return None
+    if pid:
+        try:
+            t = min(t, os.stat(f"/proc/{pid}").st_ctime)
+        except OSError:
+            pass
+    return t
 
 
 def replacement(root, dpkg, path, start_ns, soname=None):
@@ -2718,11 +2768,22 @@ def replacement(root, dpkg, path, start_ns, soname=None):
     return rep
 
 
-def _replacement(root, dpkg, path, start_ns, soname):
+def in_root(root, path):
+    """@path as the kernel names it (from our root) seen from inside the process's root: without
+    the prefix a plain chroot() adds to every name (Root.prefix)."""
     pre = getattr(root, "prefix", "")
-    if pre and path.startswith(pre + "/"):
-        path = path[len(pre):]
-    t0 = start_wall(start_ns)
+    return path[len(pre):] if pre and path.startswith(pre + "/") else path
+
+
+def _loader_file(e):
+    """Is ELF @e a dynamic loader (ld.so) by its SONAME? One loaded as a library writes its own
+    RELRO data at start-up, like the loader."""
+    return bool(e and e.ok and (e.soname or "").startswith(("ld-linux", "ld-musl", "ld64", "ld.so")))
+
+
+def _replacement(root, dpkg, path, start_ns, soname):
+    path = in_root(root, path)
+    t0 = start_wall(start_ns, getattr(root, "pid", None))
     if not t0:
         return None
     st = root.stat(path)
@@ -2772,6 +2833,7 @@ def location(root, uid, path):
     otherwise fine."""
     if path.startswith("/memfd:"):
         return "finding", "runs from a memfd: the file exists only in memory"
+    path = in_root(root, path)
     st = root.stat(path)
     odd = _owner_problem(root, uid, path) if st is not None else None
     tmp = next((d for d in TMP_DIRS if path.startswith(d)), None)

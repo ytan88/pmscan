@@ -29,12 +29,14 @@ extern int ms_proc_pid;
 extern unsigned long ms_param_init_mm;
 extern unsigned long ms_param_mmlist_lock;
 extern unsigned long ms_param_swapper_pgd;
+extern unsigned long ms_param_huge_zero_pfn;
 
 /* ---- kernel symbols that are not exported (ms_ksym.c) ---- */
 struct ms_ksyms {
 	struct mm_struct *init_mm;	/* the kernel's own mm */
 	spinlock_t *mmlist_lock;	/* protects init_mm.mmlist */
 	const char *how;		/* "kallsyms" (kprobe) or "params" (load.sh): one token */
+	unsigned long *huge_zero_pfn;	/* mm/huge_memory.c: the huge zero folio's frame, or NULL */
 };
 extern struct ms_ksyms ms_k;
 int ms_ksym_init(void);
@@ -189,7 +191,7 @@ struct ms_ptw {
 	ms_ext_emit_t emit;	/* NULL: count only. May be called under RCU: must not sleep */
 	void *priv;
 	bool stop;		/* set by emit (or a fatal signal) to end the walk early */
-	bool zero_pmd;		/* a special PMD in the current VMA is the huge zero folio */
+	struct vm_area_struct *vma;	/* the VMA being walked */
 	struct ms_ext run;	/* extent being built */
 	struct ms_pt_stats st;
 };
@@ -380,5 +382,7 @@ struct ms_req {
 	size_t len;
 	bool rendered;
 };
+
+#include "ms_compat.h"	/* the kernel APIs that differ between supported kernels */
 
 #endif /* _PMSCAN_H */

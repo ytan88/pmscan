@@ -21,7 +21,7 @@ import time
 
 from . import VERSION, elf as E
 from .kernel import DATA_KINDS, PAGE
-from .objects import MAX_PHDR_TABLE, Layout, build_image, read_file_cache
+from .objects import MAX_FILE_COPY, MAX_PHDR_TABLE, Layout, build_image, read_file_cache
 from .process import INTERPRETERS, page_down, page_up, read_passwd
 from .report import kib, pct, safe, sudo_ids, table
 
@@ -326,12 +326,17 @@ class Output:
         self.warnings = []              # about DIR (_check_base)
         self._dirs = {}
         self.who = who = sudo_user()    # once: it may go through NSS (os.getgrouplist)
+        self.made_dirs = []             # the folders of DIR this run made, deepest first: discard() removes them
 
         def denied(e):
             return OSError(f"cannot write to {self.base}: {e.strerror or e}" +
                            (f" (the output is written as {safe(who[3])}, the user who ran sudo)" if who else ""))
         with as_user(who):
             try:
+                d = self.base
+                while d and d != "/" and not os.path.lexists(d):
+                    self.made_dirs.append(d)
+                    d = os.path.dirname(d)
                 os.makedirs(self.base, mode=0o700, exist_ok=True)
                 self.base_fd = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             except OSError as e:
@@ -512,6 +517,14 @@ class Output:
                     self.old = None
             self.tmp = None
         self.close()
+        if self.made_dirs and not self.committed:       # "on an error nothing is written": DIR included
+            with as_user(self.who):
+                for d in self.made_dirs:                # deepest first; stop at one that is in use
+                    try:
+                        os.rmdir(d)
+                    except OSError:
+                        break
+            self.made_dirs = []
 
     def close(self):
         for fd in set(self._dirs.values()) | {self.fd, self.base_fd}:
@@ -929,6 +942,11 @@ class Extract:
         if prog is None:
             raise ValueError("the program is not mapped as an ELF object")
         size = int(proc.info.exe.get("size", 0)) if prog is lb.exe else None
+        if size and size > MAX_FILE_COPY:
+            # the image is the file's size: a program file of many GiB (truncate -s 20G on a copy of
+            # a small one runs fine) would be allocated and copied several times over
+            raise ValueError(f"the program file is {size:,} bytes: larger than the {MAX_FILE_COPY >> 30} GiB "
+                             "pmscan copies")
         self.x = Extraction(proc, prog, size=size or None, swapin=o.swapin)
         self.name = safe_name(prog.path if prog.path.startswith("/") else proc.info.exe_path)
         self.out = Output(o.output, f"{self.name}.{proc.pid}")
@@ -1024,6 +1042,9 @@ class Extract:
             if not complete:
                 return "not compared: the mapped file is shared memory not all in RAM (not read back with --passive)"
         else:
+            size = os.fstat(f.fileno()).st_size
+            if size != len(data):
+                return f"not compared: the mapped file has {size} bytes, the copy {len(data)}"
             ref = os.pread(f.fileno(), max(len(data), 1) + 1, 0)
         if len(ref) != len(data):
             return f"not compared: the mapped file has {len(ref)} bytes, the copy {len(data)}"
@@ -1131,7 +1152,7 @@ class Extract:
                     if b is None:
                         unknown += 1
                         b = bytes(PAGE)
-                    elif p is not None and not p.has_data and p.kind == "nopte":
+                    elif p is not None and not p.has_data and p.kind == "nopte" and va not in proc.swapped_in:
                         v = proc.vma_at(va)
                         from_file += v is not None and not v.private_anon      # not in RAM: the file's bytes
                     out += b

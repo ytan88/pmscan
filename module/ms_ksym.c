@@ -39,6 +39,9 @@ struct ms_ksyms ms_k;
  * which on x86-64 is the symbol init_top_pgt, and mmlist_lock reads as an
  * unlocked spinlock. The probes use copy_from_kernel_nofault() so a bad
  * address cannot oops. Addresses never go to the kernel log (KASLR).
+ *
+ * A fourth symbol, huge_zero_pfn, is optional (ms_compat.h): the frame of the
+ * huge zero folio, which the page-table readers must tell from a 2M page.
  */
 typedef unsigned long (*ms_kln_t)(const char *name);
 
@@ -138,6 +141,38 @@ static bool ms_sym_is(unsigned long a, const char *name)
 	return ok;
 }
 
+/*
+ * huge_zero_pfn (mm/huge_memory.c): an unsigned long, ~0UL while there is no
+ * huge zero folio. Same sources and checks as the three above, but optional:
+ * without it the huge zero folio is known by its special bit alone, which
+ * kernels before 6.13 do not set.
+ */
+static void ms_resolve_huge_zero(ms_kln_t kln)
+{
+	unsigned long a = ms_param_huge_zero_pfn, v;
+
+	if (kln) {
+		unsigned long k = kln("huge_zero_pfn");
+
+		if (a && a != k) {
+			pr_warn("huge_zero_pfn_addr disagrees with kallsyms: ignored\n");
+			return;
+		}
+		a = k;
+	}
+	if (!a) {
+		pr_info("huge_zero_pfn not resolved: the huge zero folio is told apart by its special bit only\n");
+		return;
+	}
+	if (!ms_in_image(a) || !IS_ALIGNED(a, sizeof(unsigned long)) ||
+	    (!kln && !ms_sym_is(a, "huge_zero_pfn")) ||
+	    copy_from_kernel_nofault(&v, (void *)a, sizeof(v))) {
+		pr_warn("huge_zero_pfn_addr rejected: not that symbol's address (kallsyms)\n");
+		return;
+	}
+	ms_k.huge_zero_pfn = (unsigned long *)a;
+}
+
 int ms_ksym_init(void)
 {
 	unsigned long a_mm = ms_param_init_mm;
@@ -145,6 +180,8 @@ int ms_ksym_init(void)
 	unsigned long a_pgd = ms_param_swapper_pgd;
 	ms_kln_t kln = ms_get_kallsyms_lookup_name();
 	int ret;
+
+	ms_resolve_huge_zero(kln);
 
 	if (kln) {
 		unsigned long k_mm = kln("init_mm");

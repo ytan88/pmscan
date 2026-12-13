@@ -2,6 +2,10 @@
 # Copyright (C) 2026 Yiping Tan
 obj-m := pmscan.o
 
+# build/ms_features.h, written by the top-level Makefile before this runs: which
+# kernel APIs the headers have (module/probe/). ms_compat.h refuses to build without it.
+ccflags-y += $(if $(MS_FEATURES_H),-include $(MS_FEATURES_H),-DMS_NO_FEATURES)
+
 pmscan-y := ms_main.o \
 		 ms_ksym.o \
 		 ms_procfs.o \

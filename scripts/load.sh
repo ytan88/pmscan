@@ -22,6 +22,7 @@ mm=$(sym init_mm)
 lock=$(sym mmlist_lock)
 pgd=$(sym init_top_pgt)
 [ -n "$pgd" ] || pgd=$(sym swapper_pg_dir)
+hz=$(sym huge_zero_pfn)
 
 # Pass NAME=VALUE only for a symbol that was found and is not hidden (all zeros):
 # an empty or zero address would make insmod fail or be ignored.
@@ -34,11 +35,12 @@ param() {
 param init_mm_addr "$mm"
 param mmlist_lock_addr "$lock"
 param swapper_pgd_addr "$pgd"
+param huge_zero_pfn_addr "$hz"
 if [ -z "$params" ]; then
 	echo "load.sh: kallsyms addresses hidden; the module will try kallsyms itself" \
 		"(not possible on IBT/CFI kernels: swap walker then disabled)" >&2
 else
-	echo "load.sh: init_mm=${mm:-?} mmlist_lock=${lock:-?} swapper_pg_dir=${pgd:-?}"
+	echo "load.sh: init_mm=${mm:-?} mmlist_lock=${lock:-?} swapper_pg_dir=${pgd:-?} huge_zero_pfn=${hz:-?}"
 fi
 
 if grep -q '^pmscan ' /proc/modules; then

@@ -172,6 +172,7 @@ vma 6407a4cb9000-6407a4dad000 r--p 00000000 08:02 918071 /usr/lib/cargo/bin/core
 | `max_entries` | 8192 | capacity of each process walk, 16–1048576, set at load time only. Raise it on machines with more processes (`ps` says `TRUNCATED` when it is too small) |
 | `init_mm_addr`, `mmlist_lock_addr` | — | fallback addresses of `init_mm` and `mmlist_lock`; `load.sh` fills them in |
 | `swapper_pgd_addr` | — | the address of `init_top_pgt`, which validates `init_mm` (its `pgd` must be this table); `load.sh` fills it in |
+| `huge_zero_pfn_addr` | — | the address of `huge_zero_pfn`, the frame of the huge zero folio; `load.sh` fills it in. Optional: without it, the module tells that folio apart by its special bit, which kernels before 6.13 do not set ([kernels](kernels.md#what-an-older-kernel-cannot-show)) |
 
 The module needs two kernel symbols that are not exported, `init_mm` and `mmlist_lock`. It looks
 them up itself where it can (not on kernels built with Intel IBT or CFI). `scripts/load.sh` also
@@ -182,7 +183,8 @@ unlocked spinlock. When the module could not look the symbols up itself, the ker
 must also name each address passed as the start of that symbol. If any of this fails, the swap
 walk is turned off, `ps` shows `init_mm unresolved`, and the kernel log says why
 ([troubleshooting](troubleshooting.md#kernel-log)). That is why you should load the module with
-`load.sh` rather than plain `insmod`.
+`load.sh` rather than plain `insmod`. A fourth symbol, `huge_zero_pfn`, is found and checked the
+same way, but it is optional: when it is missing, the module says so in the kernel log and goes on.
 
 ## JSON output
 
@@ -195,7 +197,7 @@ level has these keys (each command uses those that apply to it):
 | `process` | `pid`, `start`, `exec` (the identity), `exe`, `root` (the process's root as the host sees it, or `null` in another mount namespace), `host_root` |
 | `complete`, `verdict` | whether every check ran, and the verdict line |
 | `findings`, `notes`, `allowed`, `not_checked` | lists of items: `id` (the check), `severity`, `object`, `where`, `text`, `hint`; `not_checked` items have only `id`, `object` and `reason`; `allowed` items add `allowed_by` (the rule) |
-| `checks` | one entry per check: `id`, `title`, `status`, `summary` |
+| `checks` | one entry per check: `id`, `title`, `status` (`ok`, `note`, `finding`, `not_checked`, which the text output calls `incomplete`, or `skipped`), `summary` |
 | `warnings` | (`ps`, `libs`, `extract`) the self-check's `results may be filtered` reasons |
 
 `process` appears for the commands that examine one process, and the check keys for `libs` and
@@ -238,6 +240,9 @@ pmscan cannot see everything. Know these limits before you trust a clean result:
   are *not checked*. A glibc `static-pie` program has a `link_map` and is checked. L3's search for
   hidden preloads and audit libraries needs it too, so it is *not checked* in a 32-bit dynamically
   linked program.
+- **Very large programs:** `extract` copies the program file whole, at its size on disk; a program
+  file larger than 2 GiB is refused with a message (exit 2, nothing written). A copy of a small
+  program truncated to many GiB runs fine and would otherwise be allocated and copied several times.
 - **Very large processes:** for one process, pmscan copies at most 2 GiB of data from object files
   and memory images. It copies each file once, usually whole (debugging data included, as the
   section table comes last). The holes of a sparse file are neither copied nor counted, and a file
@@ -260,8 +265,10 @@ pmscan cannot see everything. Know these limits before you trust a clean result:
   ([R8](libs.md#allow-rules)) that name a program then apply to it, because they apply whenever
   the file at that path is the mapped program and only root can change it. Other checks (L2, M5)
   usually show signs of it.
-- **Platform:** x86-64 only, built and tested on Ubuntu with kernel `7.0.0-48-generic`. The module
-  reads kernel structures directly, so another kernel version may need changes.
+- **Platform:** x86-64 only. The module reads kernel structures directly; the build adapts it to
+  the kernel it is built for, and kernels from 5.14 (RHEL 9) to 7.0 were built and run
+  ([kernels](kernels.md)). Another kernel may need a new probe and a new branch in
+  `module/ms_compat.h`.
 
 ## Source layout
 
@@ -277,6 +284,7 @@ pmscan cannot see everything. Know these limits before you trust a clean result:
 | `lib/pmscan/libs.py`, `extract.py`, `ps.py`, `addrspace.py` | the four commands (`map` is `addrspace.py`) |
 | `lib/pmscan/report.py`, `allow.default` | findings, verdicts, tables, JSON; the default allow rules |
 | `module/ms_main.c`, `pmscan.h`, `Kbuild` | module init and parameters, shared header, object list |
+| `module/ms_compat.h`, `module/probe/` | one name for each kernel interface that differs between supported kernels; the programs that probe the kernel headers for them ([kernels](kernels.md)) |
 | `module/ms_procfs.c` | `/proc/pmscan/`: access checks, requests |
 | `module/ms_walk.c` | the three process walks, the PID lookup, the request target and its identity |
 | `module/ms_proc.c` | per-process facts and the `proc` file |
@@ -284,6 +292,7 @@ pmscan cannot see everything. Know these limits before you trust a clean result:
 | `module/ms_mem.c` | reading pages through their physical frames or the page cache; the `mem` file |
 | `module/ms_report.c`, `ms_ksym.c` | `anchors`, `tasks`/`lru`/`swap`, `xcheck`; kernel symbol lookup |
 | `scripts/load.sh` | loads the module, passing kernel symbol addresses as a fallback |
+| `scripts/features.sh` | writes `build/ms_features.h`, the result of the probes, for `ms_compat.h` |
 | `Makefile`, `tests/Makefile` | build, check, load and test targets; the test programs' build |
 | `tests/` | unit tests, the `/proc/pmscan` emulator they use without root, and the source of their test programs |
 | `docs/` | the documentation |
@@ -307,7 +316,16 @@ make distclean    # clean, and also remove ./pmscan_output/ (extracted evidence)
 `make` alone rebuilds the module after a kernel upgrade; `clean` is not needed for that. For a
 kernel built with gcc, the Makefile uses the compiler the kernel was built with, when it is
 installed. That is the first word of `CONFIG_CC_VERSION_TEXT` in the kernel's `.config`, such as
-`x86_64-linux-gnu-gcc-13`. Otherwise it uses the default `gcc`.
+`x86_64-linux-gnu-gcc-13`. Otherwise it uses the default `gcc`. `make KDIR=DIR` builds for the
+kernel whose headers are in `DIR` instead of the running one.
+
+Before the module is compiled, `make` compiles the probes in `module/probe/` against the kernel
+headers and writes `build/ms_features.h`, which tells `module/ms_compat.h` which kernel interfaces
+this kernel has ([kernels](kernels.md#how-the-build-adapts-to-the-kernel)). `build/probe/log` keeps
+the probe build's output; its errors are expected, one per interface the kernel lacks. Nothing is
+written into `module/`: kbuild's `MO=` option builds into `build/` on kernels from 6.13, and on
+older kernels the Makefile builds in `build/src/`, a tree of links to `module/`, and copies the
+module to `build/pmscan.ko`.
 
 Every path is anchored to the Makefile's directory, so `make -f PATH/Makefile` works from
 anywhere. The directories that `make clean` removes cannot be moved elsewhere from the command

@@ -115,12 +115,12 @@ static void ms_read_exe(struct mm_struct *mm, struct ms_mminfo *mi, char *pathbu
 
 	f = ms_mm_exe_file(mm);
 	if (!f) {
-		strscpy(mi->exe, "-");
-		strscpy(mi->exe_flags, "-");
+		strscpy(mi->exe, "-", sizeof(mi->exe));
+		strscpy(mi->exe_flags, "-", sizeof(mi->exe_flags));
 		return;
 	}
 	p = d_path(file_user_path(f), pathbuf, PATH_MAX);
-	strscpy(mi->exe, IS_ERR(p) ? "?" : p);	/* fits: both PATH_MAX; escaped when printed */
+	strscpy(mi->exe, IS_ERR(p) ? "?" : p, sizeof(mi->exe));	/* both PATH_MAX; escaped when printed */
 	inode = file_user_inode(f);
 	mi->exe_dev = inode->i_sb->s_dev;
 	mi->exe_ino = inode->i_ino;
@@ -186,8 +186,8 @@ static void ms_read_ldenv(struct mm_struct *mm, struct ms_mminfo *mi, u8 *page)
 	char *o = mi->ld_env;
 
 	end = min(mi->env_end, mi->env_start + MS_ENV_MAX);
-	if (mi->env_end > end)
-		unknown = true;
+	if (mi->env_end > end || mi->env_end <= mi->env_start)
+		unknown = true;		/* too long to read, or no range (prctl rewrote it): not known */
 	for (va = mi->env_start; va < end; ) {
 		unsigned long off = va & ~PAGE_MASK;
 		size_t n = min(end - va, PAGE_SIZE - off);
@@ -224,7 +224,7 @@ static void ms_read_argv0(struct mm_struct *mm, struct ms_mminfo *mi, u8 *page)
 	size_t n, len, i, base = 0;
 	const char *s;
 
-	strscpy(mi->argv0, "?");
+	strscpy(mi->argv0, "?", sizeof(mi->argv0));
 	if (mi->arg_end <= mi->arg_start)
 		return;
 	if (!ms_pg_has_data(ms_mem_peek(mm, mi->arg_start, page)))
@@ -241,7 +241,7 @@ static void ms_read_argv0(struct mm_struct *mm, struct ms_mminfo *mi, u8 *page)
 		base = 0;
 	ms_escape(mi->argv0, sizeof(mi->argv0), s + base, len - base);
 	if (!mi->argv0[0])
-		strscpy(mi->argv0, "-");
+		strscpy(mi->argv0, "-", sizeof(mi->argv0));
 }
 
 /* ------------------------------------------------------------ the VMAs */
@@ -299,8 +299,8 @@ void ms_mminfo_read(struct mm_struct *mm, struct ms_mminfo *mi, char *pathbuf)
 	u8 *page;
 
 	memset(mi, 0, sizeof(*mi));
-	strscpy(mi->ld_env, "?");
-	strscpy(mi->argv0, "?");
+	strscpy(mi->ld_env, "?", sizeof(mi->ld_env));
+	strscpy(mi->argv0, "?", sizeof(mi->argv0));
 
 	/* lock-free fields */
 	mi->mm_users = atomic_read(&mm->mm_users);
@@ -323,7 +323,7 @@ void ms_mminfo_read(struct mm_struct *mm, struct ms_mminfo *mi, char *pathbuf)
 
 	/* list membership: racy snapshot, informational only */
 	mi->on_swaplist = !list_empty(&mm->mmlist);
-#ifdef CONFIG_LRU_GEN_WALKS_MMU
+#ifdef MS_HAVE_LRU_GEN_MM_LIST
 	mi->on_lrulist = !list_empty(&mm->lru_gen.list);
 #endif
 

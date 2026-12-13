@@ -79,7 +79,7 @@ static void ms_entry_fill(struct ms_entry *e, struct mm_struct *mm, struct task_
 	memset(e, 0, sizeof(*e));
 	e->mm = mm;
 	if (!t) {
-		strscpy(e->comm, "?");
+		strscpy(e->comm, "?", sizeof(e->comm));
 		return;
 	}
 	e->pid = task_pid_nr(t);
@@ -250,12 +250,13 @@ static int ms_walk_tasks(struct ms_snap *s)
  * while we hold mm_list.lock the mm memory is valid; mmget_not_zero() decides
  * whether its contents are still alive (as get_next_mm() in vmscan.c does).
  * mem_cgroup_iter() is not exported, so memcgs are visited with
- * css_for_each_descendant_pre() from root_mem_cgroup under RCU. An mm may
- * migrate between memcgs during the walk and be seen twice or missed; the
- * report dedups by pointer.
+ * css_for_each_descendant_pre() from the root memcg (ms_root_memcg()) under
+ * RCU. An mm may migrate between memcgs during the walk and be seen twice or
+ * missed; the report dedups by pointer. Kernels from 6.1 (CONFIG_LRU_GEN, from
+ * 6.8 CONFIG_LRU_GEN_WALKS_MMU) have the lists: MS_HAVE_LRU_GEN_MM_LIST.
  */
 
-#if IS_ENABLED(CONFIG_LRU_GEN_WALKS_MMU) && IS_ENABLED(CONFIG_MEMCG)
+#if defined(MS_HAVE_LRU_GEN_MM_LIST) && IS_ENABLED(CONFIG_MEMCG)
 /*
  * Visit every memcg's mm list under its lock. @fn returns true to stop.
  * Atomic critical sections (no sleeping, no allocation); the lock keeps every
@@ -266,6 +267,7 @@ static int ms_lru_each(bool (*fn)(void *priv, struct mm_struct *mm, u64 memcg_id
 		       void *priv, unsigned int *n_lists)
 {
 	struct cgroup_subsys_state *css;
+	struct mem_cgroup *root;
 	bool stop = false;
 
 	/* memcg off at boot => single static list inside vmscan.c, not reachable */
@@ -273,7 +275,12 @@ static int ms_lru_each(bool (*fn)(void *priv, struct mm_struct *mm, u64 memcg_id
 		return -EOPNOTSUPP;
 
 	rcu_read_lock();
-	css_for_each_descendant_pre(css, &root_mem_cgroup->css) {
+	root = ms_root_memcg();
+	if (!root) {
+		rcu_read_unlock();
+		return -EOPNOTSUPP;
+	}
+	css_for_each_descendant_pre(css, &root->css) {
 		struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 		struct lru_gen_mm_list *ml = &memcg->mm_list;
 		u64 memcg_id = cgroup_id(css->cgroup);
@@ -373,12 +380,7 @@ static int ms_walk_swap(struct ms_snap *s)
 
 struct file *ms_mm_exe_file(struct mm_struct *mm)
 {
-	struct file *f;
-
-	rcu_read_lock();
-	f = get_file_rcu(&mm->exe_file);
-	rcu_read_unlock();
-	return f;
+	return ms_get_exe_file(mm);
 }
 
 int ms_target_get(pid_t nr, struct ms_target *t)

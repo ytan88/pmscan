@@ -12,6 +12,7 @@ or a descriptor the process still holds: `file_at=` on one it closed gives EACCE
 where the module reads it), the zero page is guessed (all zeros, not exclusively mapped), and
 the system walks list only the processes we can read.
 """
+import contextlib
 import errno
 import os
 import re
@@ -222,17 +223,15 @@ def stat_fields(pid):
 
 def _uses_mm(pid):
     """Some thread of process @pid still has its mm (the module's ms_process_uses_mm()): an exited
-    process whose mm lives on in a CLONE_VM child (vfork) reads as exited."""
+    process whose mm lives on in a CLONE_VM child (vfork) reads as exited, and so does one that
+    has dropped its mm on the way out (exit_mm) while its state is not yet Z: /proc shows a
+    thread's mm as its Vm lines."""
     try:
-        if stat_fields(pid)[3] not in ("Z", "X"):
+        if "VmSize:" in _read(f"/proc/{pid}/status"):
             return True
-        for t in os.listdir(f"/proc/{pid}/task"):
-            s = _read(f"/proc/{pid}/task/{t}/stat")
-            if s[s.rindex(")") + 2:].split()[:1] not in (["Z"], ["X"]):
-                return True
-    except (OSError, ValueError, IndexError):
-        pass
-    return False
+        return any("VmSize:" in _read(f"/proc/{pid}/task/{t}/status") for t in os.listdir(f"/proc/{pid}/task"))
+    except OSError:
+        return False
 
 
 class EmuTransport:
@@ -310,6 +309,21 @@ class EmuTransport:
         return int(stat_fields(pid)[22]) * 1_000_000_000 // self.clk
 
     def text(self, name, request=None):
+        try:
+            return self._text(name, request)
+        except OSError as e:
+            if e.filename is None:          # one of ours (_err): the module's own errno
+                raise
+            # a /proc file of the process that went away under us: the module says ESRCH
+            pid = 0
+            if request and name in self.KEYS:
+                with contextlib.suppress(OSError, ValueError):
+                    pid = int(self._parse(name, request).get("pid", 0))
+            if not pid or not os.path.exists(f"/proc/{pid}/stat") or not _uses_mm(pid):
+                raise _err(errno.ESRCH) from None
+            raise _err(errno.EIO) from None
+
+    def _text(self, name, request=None):
         if request is not None and name not in self.KEYS:
             raise _err(errno.EINVAL)            # this file takes no requests
         if name == "version":
@@ -560,9 +574,13 @@ class EmuMem:
     def __init__(self, pid, file_at, pagecache, ex):
         self.pid, self.pagecache, self.ex = pid, pagecache, ex
         self.maps = Maps(pid)
-        es = os.stat(f"/proc/{pid}/exe")
+        try:
+            es = os.stat(f"/proc/{pid}/exe")
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            raise _err(errno.ESRCH) from None      # gone (or a zombie) meanwhile: as the module says
         # the module compares the inode itself: here device and inode (the device as pmap prints it)
-        self.exe_key = (_exe_dev(es, self.maps, os.readlink(f"/proc/{pid}/exe")), es.st_ino)
+        self.exe_key = (_exe_dev(es, self.maps, exe), es.st_ino)
         self.file = None
         if file_at is not None:
             v = self.maps.at(file_at)
@@ -621,7 +639,16 @@ class EmuMem:
             raise _err(errno.ESTALE)
         out = bytearray()
         for i in range(size // (PAGE + 64)):
-            rec = self._frec(pos + i * PAGE) if self.file else self._vrec(pos + i * PAGE)
+            try:
+                rec = self._frec(pos + i * PAGE) if self.file else self._vrec(pos + i * PAGE)
+            except OSError as e:
+                # /proc/PID/{mem,pagemap} of a process that exited under the read: the module says
+                # ESRCH (it rechecks the process at every read), never EACCES
+                if e.errno in (errno.ESRCH, errno.ESTALE, errno.EINVAL):
+                    raise
+                if not os.path.exists(f"/proc/{self.pid}/stat") or not _uses_mm(self.pid):
+                    raise _err(errno.ESRCH) from None
+                raise _err(errno.EIO) from None
             if rec is None:
                 break
             out += rec
